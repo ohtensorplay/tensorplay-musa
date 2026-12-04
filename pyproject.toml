@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tensorplay-musa"
+version = "0.1.0"
+description = "Moore Threads MUSA device backend for TensorPlay"
+requires-python = ">=3.10"
+dependencies = ["tensorplay"]
+readme = "README.md"
+license = { file = "LICENSE" }
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: C++",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.urls]
+Homepage = "https://github.com/ohtensorplay/tensorplay-musa"
+Repository = "https://github.com/ohtensorplay/tensorplay-musa"
+TensorPlay = "https://github.com/lexing-2026/TensorPlay"
+
+# `import tensorplay` loads the backend when the MUSA SDK is present.
+[project.entry-points."tensorplay.backends"]
+musa = "tensorplay_musa:_autoload"
+
+# `tensorplay.distributed.init_process_group("mccl")` once the SDK is present.
+[project.entry-points."tensorplay.distributed.backends"]
+mccl = "tensorplay_musa.distributed:register"
+
+[tool.setuptools]
+packages = ["tensorplay_musa"]
+
+[tool.setuptools.package-data]
+# Device and host kernel sources ship with the wheel.  The native half builds
+# against the installed MUSA SDK the first time the backend loads.
+tensorplay_musa = [
+  "csrc/*.cpp",
+  "csrc/*.h",
+  "kernels/*.mu",
+  "kernels/*.h",
+]

@@ -1,0 +1,245 @@
+// Allocation, copies, casts and fills: the kernels every other kernel of the
+// backend (and the host fallback) is built on.
+
+#include <cstring>
+#include <optional>
+#include <utility>
+
+#include "Dispatcher.h"
+#include "LocalDispatchKeySet.h"
+#include "MusaKernels.h"
+#include "tensorplay/ops/KernelSignatures.h"
+
+namespace tensorplay {
+namespace musa {
+
+namespace {
+
+int64_t numel_of(const std::vector<int64_t>& sizes) {
+    int64_t n = 1;
+    for (int64_t d : sizes) {
+        TP_CHECK(d >= 0, "MUSA: negative dimension ", d, " in a requested size");
+        n *= d;
+    }
+    return n;
+}
+
+// Run the host copy kernel directly: the call that reached this kernel has
+// already passed autograd.
+void host_copy(Tensor& dst, const Tensor& src) {
+    impl::ExcludeDispatchKeyGuard below(DispatchKeySet::autograd_keys());
+    DispatchStub<Tensor&, Tensor&, const Tensor&, bool>::call("copy_", DispatchKey::CPU, dst,
+                                                              src, false);
+}
+
+Tensor host_tensor(const std::vector<int64_t>& sizes, DType dtype) {
+    return Tensor(Storage(static_cast<size_t>(numel_of(sizes)) * elementSize(dtype)), sizes,
+                  dtype);
+}
+
+Tensor to_host_dense(const Tensor& src) {
+    const Tensor dense = contiguous_on_device(src);
+    Tensor host = host_tensor(dense.sizes().vec(), dense.dtype());
+    copy_to_host(host.data_ptr(), dense.data_ptr(),
+                 static_cast<size_t>(dense.numel()) * elementSize(dense.dtype()),
+                 index_of(dense.device()));
+    return host;
+}
+
+void host_to_device(Tensor& dst, const Tensor& src) {
+    // Shape, dtype and layout are settled while both tensors are on the host,
+    // so only dense bytes cross the bus.
+    Tensor host = src;
+    if (host.sizes().vec() != dst.sizes().vec()) host = host.expand(dst.sizes().vec());
+    if (host.dtype() != dst.dtype()) host = host.to(dst.dtype());
+    host = host.contiguous();
+    const size_t nbytes = static_cast<size_t>(dst.numel()) * elementSize(dst.dtype());
+    const int index = index_of(dst.device());
+    if (dst.is_contiguous()) {
+        copy_to_device(dst.data_ptr(), host.data_ptr(), nbytes, index);
+        return;
+    }
+    Tensor staging = empty_on(dst.sizes().vec(), dst.dtype(), index);
+    copy_to_device(staging.data_ptr(), host.data_ptr(), nbytes, index);
+    strided_copy(dst, staging);
+}
+
+void device_to_host(Tensor& dst, const Tensor& src) {
+    if (dst.is_contiguous() && src.is_contiguous() && dst.dtype() == src.dtype() &&
+        dst.sizes().vec() == src.sizes().vec()) {
+        copy_to_host(dst.data_ptr(), src.data_ptr(),
+                     static_cast<size_t>(dst.numel()) * elementSize(dst.dtype()),
+                     index_of(src.device()));
+        return;
+    }
+    host_copy(dst, to_host_dense(src));
+}
+
+void device_to_device(Tensor& dst, const Tensor& src) {
+    const int index = index_of(dst.device());
+    if (index_of(src.device()) != index) {
+        host_to_device(dst, to_host_dense(src));
+        return;
+    }
+    Tensor source = src;
+    if (source.sizes().vec() != dst.sizes().vec()) source = source.expand(dst.sizes().vec());
+    if (source.dtype() != dst.dtype()) source = to_dtype(source, dst.dtype());
+    strided_copy(dst, source);
+}
+
+bool fill_supported(DType dtype) { return dtype_code(dtype).has_value(); }
+
+void fill_device(Tensor& self, const Scalar& value) {
+    const int index = index_of(self.device());
+    const auto code = dtype_code(self.dtype());
+    TP_CHECK(code.has_value(), "MUSA fill: dtype ", toString(self.dtype()),
+             " has no device kernel");
+    double f = 0;
+    int64_t i = 0;
+    switch (self.dtype()) {
+        case DType::Bool:
+            i = value.to<bool>() ? 1 : 0;
+            f = static_cast<double>(i);
+            break;
+        case DType::Int8:
+        case DType::UInt8:
+        case DType::Int16:
+        case DType::Int32:
+        case DType::Int64:
+            i = value.to<int64_t>();
+            f = static_cast<double>(i);
+            break;
+        default:
+            f = value.to<double>();
+            i = static_cast<int64_t>(f);
+            break;
+    }
+    Tensor dense = self.is_contiguous() ? self
+                                        : empty_on(self.sizes().vec(), self.dtype(), index);
+    if (dense.numel() > 0) {
+        DeviceGuard guard(index);
+        check_launch(tp_musa_fill(dense.data_ptr(), *code, f, i, dense.numel(), stream(index)),
+                     "fill");
+    }
+    if (!self.is_contiguous()) strided_copy(self, dense);
+}
+
+Tensor empty_kernel(const std::vector<int64_t>& size, std::optional<DType> dtype,
+                    std::optional<Device> device, bool pin_memory) {
+    TP_CHECK(!pin_memory, "MUSA tensors cannot be pinned host memory");
+    numel_of(size);
+    const int index = device ? index_of(*device) : current_device();
+    return empty_on(size, dtype.value_or(DType::Float32), index);
+}
+
+Tensor empty_memory_format_kernel(const std::vector<int64_t>& size,
+                                  std::optional<DType> dtype, std::optional<int64_t> layout,
+                                  std::optional<Device> device,
+                                  std::optional<bool> pin_memory,
+                                  std::optional<int64_t> memory_format) {
+    (void)layout;
+    (void)memory_format;
+    return empty_kernel(size, dtype, device, pin_memory.value_or(false));
+}
+
+Tensor& copy_kernel(Tensor& self, const Tensor& src, bool non_blocking) {
+    (void)non_blocking;
+    if (self.numel() == 0) return self;
+    const bool self_musa = self.device().is_privateuse1();
+    const bool src_musa = src.device().is_privateuse1();
+    TP_CHECK((self_musa || self.device().is_cpu()) && (src_musa || src.device().is_cpu()),
+             "MUSA copies run between MUSA devices and the host, not ",
+             src.device().toString(), " -> ", self.device().toString());
+    if (self_musa && src_musa) {
+        device_to_device(self, src);
+    } else if (self_musa) {
+        host_to_device(self, src);
+    } else {
+        device_to_host(self, src);
+    }
+    return self;
+}
+
+Tensor& fill_kernel(Tensor& self, const Scalar& value) {
+    if (self.numel() == 0) return self;
+    if (!fill_supported(self.dtype())) {
+        Tensor host = host_tensor(self.sizes().vec(), self.dtype());
+        impl::ExcludeDispatchKeyGuard below(DispatchKeySet::autograd_keys());
+        DispatchStub<Tensor&, Tensor&, const Scalar&>::call("fill_.Scalar", DispatchKey::CPU,
+                                                            host, value);
+        host_to_device(self, host);
+        return self;
+    }
+    fill_device(self, value);
+    return self;
+}
+
+Tensor& zero_kernel(Tensor& self) { return fill_kernel(self, Scalar(int64_t(0))); }
+
+Tensor clone_kernel(const Tensor& self, std::optional<int64_t> memory_format) {
+    (void)memory_format;
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index_of(self.device()));
+    if (out.numel() > 0) strided_copy(out, self);
+    return out;
+}
+
+Tensor contiguous_kernel(const Tensor& self, int64_t memory_format) {
+    (void)memory_format;
+    if (self.is_contiguous()) return self;
+    return clone_kernel(self, std::nullopt);
+}
+
+Tensor empty_like_kernel(const Tensor& self, DType dtype, std::optional<Device> device) {
+    const DType type = dtype == DType::Undefined ? self.dtype() : dtype;
+    if (device && !device->is_privateuse1()) {
+        return Tensor(self.sizes().vec(), type, *device);
+    }
+    const int index = device ? index_of(*device) : index_of(self.device());
+    return empty_on(self.sizes().vec(), type, index);
+}
+
+Tensor full_like_kernel(const Tensor& self, const Scalar& value, DType dtype,
+                        std::optional<Device> device) {
+    Tensor result = empty_like_kernel(self, dtype, device);
+    result.fill_(value);
+    return result;
+}
+
+Tensor zeros_like_kernel(const Tensor& self, DType dtype, std::optional<Device> device) {
+    return full_like_kernel(self, Scalar(int64_t(0)), dtype, device);
+}
+
+Tensor ones_like_kernel(const Tensor& self, DType dtype, std::optional<Device> device) {
+    return full_like_kernel(self, Scalar(int64_t(1)), dtype, device);
+}
+
+Scalar item_kernel(const Tensor& self) {
+    TP_CHECK(self.numel() == 1, "item() only supported for 1-element tensors");
+    Tensor host = host_tensor(self.sizes().vec(), self.dtype());
+    device_to_host(host, self);
+    return host.item();
+}
+
+namespace sig = kernel_signatures;
+
+TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSACopyKernels) {
+    m.impl("empty_like", static_cast<sig::empty_like*>(&empty_like_kernel));
+    m.impl("zeros_like", static_cast<sig::zeros_like*>(&zeros_like_kernel));
+    m.impl("ones_like", static_cast<sig::ones_like*>(&ones_like_kernel));
+    m.impl("full_like", static_cast<sig::full_like*>(&full_like_kernel));
+    m.impl("item", static_cast<sig::item*>(&item_kernel));
+    m.impl("_local_scalar_dense", static_cast<sig::_local_scalar_dense*>(&item_kernel));
+    m.impl("empty", static_cast<sig::empty*>(&empty_kernel));
+    m.impl("empty.memory_format",
+           static_cast<sig::empty__memory_format*>(&empty_memory_format_kernel));
+    m.impl("copy_", static_cast<sig::copy_*>(&copy_kernel));
+    m.impl("fill_.Scalar", static_cast<sig::fill___Scalar*>(&fill_kernel));
+    m.impl("zero_", static_cast<sig::zero_*>(&zero_kernel));
+    m.impl("clone", static_cast<sig::clone*>(&clone_kernel));
+    m.impl("contiguous", static_cast<sig::contiguous*>(&contiguous_kernel));
+}
+
+} // namespace
+
+} // namespace musa
+} // namespace tensorplay

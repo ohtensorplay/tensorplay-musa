@@ -1,0 +1,412 @@
+// Elementwise unary math and binary arithmetic on MUSA kernels, with the
+// scalar forms folded into one affine transform.
+
+#include <optional>
+
+#include "CpuFallback.h"
+#include "Dispatcher.h"
+#include "MusaKernels.h"
+#include "tensorplay/ops/KernelSignatures.h"
+
+namespace tensorplay {
+namespace musa {
+
+namespace {
+
+namespace sig = kernel_signatures;
+
+// Unary op codes, matching kernels/device.h.
+enum UnaryOp : int {
+    UN_NEG = 0,
+    UN_ABS,
+    UN_EXP,
+    UN_LOG,
+    UN_SQRT,
+    UN_RSQRT,
+    UN_SIN,
+    UN_COS,
+    UN_TANH,
+    UN_SIGMOID,
+    UN_RELU,
+    UN_SILU,
+    UN_GELU,
+    UN_SIGN,
+    UN_FLOOR,
+    UN_CEIL,
+    UN_ROUND,
+    UN_TRUNC,
+    UN_RECIP,
+    UN_SQUARE,
+};
+
+enum BinaryOp : int {
+    BIN_ADD = 0,
+    BIN_SUB,
+    BIN_MUL,
+    BIN_DIV,
+    BIN_MAX,
+    BIN_MIN,
+};
+
+bool is_host_scalar(const Tensor& t) {
+    return t.device().is_cpu() && t.numel() == 1 && t.dim() == 0;
+}
+
+bool int_unary(int op) {
+    return op == UN_NEG || op == UN_ABS || op == UN_SIGN || op == UN_FLOOR || op == UN_CEIL ||
+           op == UN_ROUND || op == UN_TRUNC || op == UN_SQUARE;
+}
+
+DType binary_result_dtype(const Tensor& a, const Tensor& b) {
+    if (a.dtype() == b.dtype()) return a.dtype();
+    const bool a_scalar = a.dim() == 0;
+    const bool b_scalar = b.dim() == 0;
+    if (a_scalar != b_scalar) {
+        const Tensor& full = a_scalar ? b : a;
+        const Tensor& scalar = a_scalar ? a : b;
+        const bool same_kind = isFloatingType(full.dtype()) == isFloatingType(scalar.dtype()) &&
+                               (full.dtype() == DType::Bool) == (scalar.dtype() == DType::Bool);
+        if (same_kind || (isFloatingType(full.dtype()) && !isFloatingType(scalar.dtype()))) {
+            return full.dtype();
+        }
+    }
+    return promoteTypes(a.dtype(), b.dtype());
+}
+
+std::optional<Tensor> unary_native(const Tensor& self, const std::optional<Tensor>& out,
+                                   int op) {
+    if (!self.device().is_privateuse1()) return std::nullopt;
+    // Float64 math runs at host precision until a double kernel exists.
+    if (self.dtype() == DType::Float64) return std::nullopt;
+    const int index = index_of(self.device());
+    const auto code = dtype_code(self.dtype());
+    if (!code) return std::nullopt;
+    if (!isFloatingType(self.dtype()) && !int_unary(op)) return std::nullopt;
+
+    const Tensor x = contiguous_on_device(self);
+    const bool write_out = out && out->defined() && out->is_contiguous() &&
+                           out->dtype() == x.dtype() && out->sizes().vec() == x.sizes().vec() &&
+                           out->device().is_privateuse1() && index_of(out->device()) == index;
+    Tensor y = write_out ? *out : empty_on(x.sizes().vec(), x.dtype(), index);
+    if (y.numel() > 0) {
+        DeviceGuard guard(index);
+        check_launch(tp_musa_unary(y.data_ptr(), x.data_ptr(), *code, op, y.numel(),
+                                   stream(index)),
+                     "unary");
+    }
+    if (out && out->defined() && !write_out) {
+        strided_copy(*out, y);
+        return *out;
+    }
+    return y;
+}
+
+std::optional<Tensor> binary_native(const Tensor& a, const Tensor& b, double alpha, int op,
+                                    const std::optional<Tensor>& out) {
+    const bool a_m = a.device().is_privateuse1();
+    const bool b_m = b.device().is_privateuse1();
+    if (!(a_m || is_host_scalar(a)) || !(b_m || is_host_scalar(b))) return std::nullopt;
+    if (!a_m && !b_m) return std::nullopt;
+
+    const Tensor& anchor = a_m ? a : b;
+    const int index = index_of(anchor.device());
+    const DType dtype = binary_result_dtype(a, b);
+    const auto code = dtype_code(dtype);
+    if (!code) return std::nullopt;
+    // Float64 math runs at host precision until a double kernel exists.
+    if (dtype == DType::Float64) return std::nullopt;
+    // True division on integers promotes on the host; only floating types
+    // divide on the device.
+    if (op == BIN_DIV && !isFloatingType(dtype)) return std::nullopt;
+
+    std::vector<int64_t> shape = broadcast_shape(a.sizes().vec(), b.sizes().vec());
+    if (out && out->defined()) {
+        if (out->dtype() != dtype || out->sizes().vec() != shape ||
+            !out->device().is_privateuse1())
+            return std::nullopt;
+    }
+    Tensor result = out && out->defined() ? *out : empty_on(shape, dtype, index);
+
+    Tensor left = a_m ? to_dtype(contiguous_on_device(a), dtype)
+                      : empty_on({1}, dtype, index);
+    Tensor right = b_m ? to_dtype(contiguous_on_device(b), dtype)
+                       : empty_on({1}, dtype, index);
+    if (!a_m) left.fill_(a.item());
+    if (!b_m) right.fill_(b.item());
+
+    // `alpha` scales the first operand for add and sub.
+    if ((op == BIN_ADD || op == BIN_SUB) && alpha != 1.0) {
+        const Tensor scaled = empty_on(left.sizes().vec(), dtype, index);
+        DeviceGuard guard(index);
+        check_launch(tp_musa_affine(scaled.data_ptr(), left.data_ptr(), *code, alpha, 0.0,
+                                    scaled.numel(), stream(index)),
+                     "affine");
+        left = scaled;
+    }
+    if (result.numel() == 0) return result;
+
+    Tensor dense = result.is_contiguous() ? result
+                                          : empty_on(shape, dtype, index);
+    Geo g = make_geo(left, right, dense);
+    {
+        DeviceGuard guard(index);
+        check_launch(tp_musa_binary(dense.data_ptr(), left.data_ptr(), right.data_ptr(), *code,
+                                    op, g, stream(index)),
+                     "binary");
+    }
+    if (dense.data_ptr() != result.data_ptr()) strided_copy(result, dense);
+    return result;
+}
+
+std::optional<Tensor> affine_native(const Tensor& self, double alpha, double beta,
+                                    const std::optional<Tensor>& out, DType dtype) {
+    if (!self.device().is_privateuse1()) return std::nullopt;
+    const int index = index_of(self.device());
+    // Integer scalars change an integer tensor's dtype on the host, so those
+    // calls are left to the fallback.
+    if (!native_float(self.dtype(), index)) return std::nullopt;
+    const auto code = dtype_code(dtype);
+    if (!code) return std::nullopt;
+    const Tensor x = to_dtype(contiguous_on_device(self), dtype);
+    const bool write_out = out && out->defined() && out->is_contiguous() &&
+                           out->dtype() == dtype &&
+                           out->sizes().vec() == x.sizes().vec() &&
+                           out->device().is_privateuse1();
+    Tensor y = write_out ? *out : empty_on(x.sizes().vec(), dtype, index);
+    if (y.numel() > 0) {
+        DeviceGuard guard(index);
+        check_launch(tp_musa_affine(y.data_ptr(), x.data_ptr(), *code, alpha, beta,
+                                    y.numel(), stream(index)),
+                     "affine");
+    }
+    if (out && out->defined() && !write_out) {
+        strided_copy(*out, y);
+        return *out;
+    }
+    return y;
+}
+
+Tensor exp_kernel(const Tensor& self) {
+    if (auto r = unary_native(self, std::nullopt, UN_EXP)) return *r;
+    return cpu_fallback::Kernel<"exp", sig::exp>::call(self);
+}
+
+Tensor log_kernel(const Tensor& self) {
+    if (auto r = unary_native(self, std::nullopt, UN_LOG)) return *r;
+    return cpu_fallback::Kernel<"log", sig::log>::call(self);
+}
+
+Tensor sqrt_kernel(const Tensor& self) {
+    if (auto r = unary_native(self, std::nullopt, UN_SQRT)) return *r;
+    return cpu_fallback::Kernel<"sqrt", sig::sqrt>::call(self);
+}
+
+Tensor rsqrt_kernel(const Tensor& self) {
+    if (auto r = unary_native(self, std::nullopt, UN_RSQRT)) return *r;
+    return cpu_fallback::Kernel<"rsqrt", sig::rsqrt>::call(self);
+}
+
+Tensor neg_kernel(const Tensor& self) {
+    if (auto r = unary_native(self, std::nullopt, UN_NEG)) return *r;
+    return cpu_fallback::Kernel<"neg", sig::neg>::call(self);
+}
+
+Tensor abs_kernel(const Tensor& self) {
+    if (auto r = unary_native(self, std::nullopt, UN_ABS)) return *r;
+    return cpu_fallback::Kernel<"abs", sig::abs>::call(self);
+}
+
+Tensor sin_kernel(const Tensor& self) {
+    if (auto r = unary_native(self, std::nullopt, UN_SIN)) return *r;
+    return cpu_fallback::Kernel<"sin", sig::sin>::call(self);
+}
+
+Tensor cos_kernel(const Tensor& self) {
+    if (auto r = unary_native(self, std::nullopt, UN_COS)) return *r;
+    return cpu_fallback::Kernel<"cos", sig::cos>::call(self);
+}
+
+Tensor tanh_kernel(const Tensor& self) {
+    if (auto r = unary_native(self, std::nullopt, UN_TANH)) return *r;
+    return cpu_fallback::Kernel<"tanh", sig::tanh>::call(self);
+}
+
+Tensor sigmoid_kernel(const Tensor& self) {
+    if (auto r = unary_native(self, std::nullopt, UN_SIGMOID)) return *r;
+    return cpu_fallback::Kernel<"sigmoid", sig::sigmoid>::call(self);
+}
+
+Tensor relu_kernel(const Tensor& self) {
+    if (auto r = unary_native(self, std::nullopt, UN_RELU)) return *r;
+    return cpu_fallback::Kernel<"relu", sig::relu>::call(self);
+}
+
+Tensor& relu__kernel(Tensor& self) {
+    if (auto r = unary_native(self, self, UN_RELU)) return self;
+    return cpu_fallback::Kernel<"relu_", sig::relu_>::call(self);
+}
+
+Tensor silu_kernel(const Tensor& self) {
+    if (auto r = unary_native(self, std::nullopt, UN_SILU)) return *r;
+    return cpu_fallback::Kernel<"silu", sig::silu>::call(self);
+}
+
+Tensor gelu_kernel(const Tensor& self, const std::string& approximate) {
+    if (approximate == "tanh" || approximate == "none") {
+        if (auto r = unary_native(self, std::nullopt, UN_GELU)) return *r;
+    }
+    return cpu_fallback::Kernel<"gelu", sig::gelu>::call(self, approximate);
+}
+
+Tensor sign_kernel(const Tensor& self) {
+    if (auto r = unary_native(self, std::nullopt, UN_SIGN)) return *r;
+    return cpu_fallback::Kernel<"sign", sig::sign>::call(self);
+}
+
+Tensor square_kernel(const Tensor& self) {
+    if (auto r = unary_native(self, std::nullopt, UN_SQUARE)) return *r;
+    return cpu_fallback::Kernel<"square", sig::square>::call(self);
+}
+
+Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) {
+    if (auto r = binary_native(self, other, alpha.toDouble(), BIN_ADD, std::nullopt)) return *r;
+    return cpu_fallback::Kernel<"add.Tensor", sig::add__Tensor>::call(self, other, alpha);
+}
+
+Tensor sub_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) {
+    if (auto r = binary_native(self, other, alpha.toDouble(), BIN_SUB, std::nullopt)) return *r;
+    return cpu_fallback::Kernel<"sub.Tensor", sig::sub__Tensor>::call(self, other, alpha);
+}
+
+Tensor mul_kernel(const Tensor& self, const Tensor& other) {
+    if (auto r = binary_native(self, other, 1.0, BIN_MUL, std::nullopt)) return *r;
+    return cpu_fallback::Kernel<"mul.Tensor", sig::mul__Tensor>::call(self, other);
+}
+
+Tensor div_kernel(const Tensor& self, const Tensor& other) {
+    if (auto r = binary_native(self, other, 1.0, BIN_DIV, std::nullopt)) return *r;
+    return cpu_fallback::Kernel<"div.Tensor", sig::div__Tensor>::call(self, other);
+}
+
+Tensor maximum_kernel(const Tensor& self, const Tensor& other) {
+    if (auto r = binary_native(self, other, 1.0, BIN_MAX, std::nullopt)) return *r;
+    return cpu_fallback::Kernel<"maximum", sig::maximum>::call(self, other);
+}
+
+Tensor minimum_kernel(const Tensor& self, const Tensor& other) {
+    if (auto r = binary_native(self, other, 1.0, BIN_MIN, std::nullopt)) return *r;
+    return cpu_fallback::Kernel<"minimum", sig::minimum>::call(self, other);
+}
+
+Tensor& add__kernel(Tensor& self, const Tensor& other, const Scalar& alpha) {
+    if (binary_native(self, other, alpha.toDouble(), BIN_ADD, self)) return self;
+    return cpu_fallback::Kernel<"add_.Tensor", sig::add___Tensor>::call(self, other, alpha);
+}
+
+Tensor& sub__kernel(Tensor& self, const Tensor& other, const Scalar& alpha) {
+    if (binary_native(self, other, alpha.toDouble(), BIN_SUB, self)) return self;
+    return cpu_fallback::Kernel<"sub_.Tensor", sig::sub___Tensor>::call(self, other, alpha);
+}
+
+Tensor& mul__kernel(Tensor& self, const Tensor& other) {
+    if (binary_native(self, other, 1.0, BIN_MUL, self)) return self;
+    return cpu_fallback::Kernel<"mul_.Tensor", sig::mul___Tensor>::call(self, other);
+}
+
+Tensor& div__kernel(Tensor& self, const Tensor& other) {
+    if (binary_native(self, other, 1.0, BIN_DIV, self)) return self;
+    return cpu_fallback::Kernel<"div_.Tensor", sig::div___Tensor>::call(self, other);
+}
+
+Tensor add_scalar_kernel(const Tensor& self, const Scalar& other, const Scalar& alpha) {
+    if (auto r = affine_native(self, 1.0, alpha.toDouble() * other.toDouble(), std::nullopt,
+                               self.dtype()))
+        return *r;
+    return cpu_fallback::Kernel<"add.Scalar", sig::add__Scalar>::call(self, other, alpha);
+}
+
+Tensor sub_scalar_kernel(const Tensor& self, const Scalar& other, const Scalar& alpha) {
+    if (auto r = affine_native(self, 1.0, -alpha.toDouble() * other.toDouble(), std::nullopt,
+                               self.dtype()))
+        return *r;
+    return cpu_fallback::Kernel<"sub.Scalar", sig::sub__Scalar>::call(self, other, alpha);
+}
+
+Tensor rsub_scalar_kernel(const Tensor& self, const Scalar& other, const Scalar& alpha) {
+    if (auto r = affine_native(self, -alpha.toDouble(), other.toDouble(), std::nullopt,
+                               self.dtype()))
+        return *r;
+    return cpu_fallback::Kernel<"rsub.Scalar", sig::rsub__Scalar>::call(self, other, alpha);
+}
+
+Tensor mul_scalar_kernel(const Tensor& self, const Scalar& other) {
+    if (auto r = affine_native(self, other.toDouble(), 0.0, std::nullopt, self.dtype()))
+        return *r;
+    return cpu_fallback::Kernel<"mul.Scalar", sig::mul__Scalar>::call(self, other);
+}
+
+Tensor div_scalar_kernel(const Tensor& self, const Scalar& other) {
+    const DType dtype =
+        isFloatingType(self.dtype()) ? self.dtype() : DType::Float32;
+    if (auto r = affine_native(self, 1.0 / other.toDouble(), 0.0, std::nullopt, dtype))
+        return *r;
+    return cpu_fallback::Kernel<"div.Scalar", sig::div__Scalar>::call(self, other);
+}
+
+Tensor& add__scalar_kernel(Tensor& self, const Scalar& other, const Scalar& alpha) {
+    if (affine_native(self, 1.0, alpha.toDouble() * other.toDouble(), self, self.dtype()))
+        return self;
+    return cpu_fallback::Kernel<"add_.Scalar", sig::add___Scalar>::call(self, other, alpha);
+}
+
+Tensor& mul__scalar_kernel(Tensor& self, const Scalar& other) {
+    if (affine_native(self, other.toDouble(), 0.0, self, self.dtype())) return self;
+    return cpu_fallback::Kernel<"mul_.Scalar", sig::mul___Scalar>::call(self, other);
+}
+
+Tensor& div__scalar_kernel(Tensor& self, const Scalar& other) {
+    if (affine_native(self, 1.0 / other.toDouble(), 0.0, self, self.dtype())) return self;
+    return cpu_fallback::Kernel<"div_.Scalar", sig::div___Scalar>::call(self, other);
+}
+
+} // namespace
+
+TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSAElementwiseKernels) {
+    m.impl("exp", static_cast<sig::exp*>(&exp_kernel));
+    m.impl("log", static_cast<sig::log*>(&log_kernel));
+    m.impl("sqrt", static_cast<sig::sqrt*>(&sqrt_kernel));
+    m.impl("rsqrt", static_cast<sig::rsqrt*>(&rsqrt_kernel));
+    m.impl("neg", static_cast<sig::neg*>(&neg_kernel));
+    m.impl("abs", static_cast<sig::abs*>(&abs_kernel));
+    m.impl("sin", static_cast<sig::sin*>(&sin_kernel));
+    m.impl("cos", static_cast<sig::cos*>(&cos_kernel));
+    m.impl("tanh", static_cast<sig::tanh*>(&tanh_kernel));
+    m.impl("sigmoid", static_cast<sig::sigmoid*>(&sigmoid_kernel));
+    m.impl("relu", static_cast<sig::relu*>(&relu_kernel));
+    m.impl("relu_", static_cast<sig::relu_*>(&relu__kernel));
+    m.impl("silu", static_cast<sig::silu*>(&silu_kernel));
+    m.impl("gelu", static_cast<sig::gelu*>(&gelu_kernel));
+    m.impl("sign", static_cast<sig::sign*>(&sign_kernel));
+    m.impl("square", static_cast<sig::square*>(&square_kernel));
+    m.impl("add.Tensor", static_cast<sig::add__Tensor*>(&add_kernel));
+    m.impl("sub.Tensor", static_cast<sig::sub__Tensor*>(&sub_kernel));
+    m.impl("mul.Tensor", static_cast<sig::mul__Tensor*>(&mul_kernel));
+    m.impl("div.Tensor", static_cast<sig::div__Tensor*>(&div_kernel));
+    m.impl("maximum", static_cast<sig::maximum*>(&maximum_kernel));
+    m.impl("minimum", static_cast<sig::minimum*>(&minimum_kernel));
+    m.impl("add_.Tensor", static_cast<sig::add___Tensor*>(&add__kernel));
+    m.impl("sub_.Tensor", static_cast<sig::sub___Tensor*>(&sub__kernel));
+    m.impl("mul_.Tensor", static_cast<sig::mul___Tensor*>(&mul__kernel));
+    m.impl("div_.Tensor", static_cast<sig::div___Tensor*>(&div__kernel));
+    m.impl("add.Scalar", static_cast<sig::add__Scalar*>(&add_scalar_kernel));
+    m.impl("sub.Scalar", static_cast<sig::sub__Scalar*>(&sub_scalar_kernel));
+    m.impl("rsub.Scalar", static_cast<sig::rsub__Scalar*>(&rsub_scalar_kernel));
+    m.impl("mul.Scalar", static_cast<sig::mul__Scalar*>(&mul_scalar_kernel));
+    m.impl("div.Scalar", static_cast<sig::div__Scalar*>(&div_scalar_kernel));
+    m.impl("add_.Scalar", static_cast<sig::add___Scalar*>(&add__scalar_kernel));
+    m.impl("mul_.Scalar", static_cast<sig::mul___Scalar*>(&mul__scalar_kernel));
+    m.impl("div_.Scalar", static_cast<sig::div___Scalar*>(&div__scalar_kernel));
+}
+
+} // namespace musa
+} // namespace tensorplay

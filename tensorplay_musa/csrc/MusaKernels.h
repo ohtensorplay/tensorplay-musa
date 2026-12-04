@@ -1,0 +1,100 @@
+#pragma once
+
+// Host-side helpers shared by the kernel translation units: dtype mapping,
+// allocation on a MUSA device, strided copies and the launch descriptors for
+// the device kernels.
+
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+#include "MusaAllocator.h"
+#include "MusaRuntime.h"
+#include "Tensor.h"
+
+namespace tensorplay {
+namespace musa {
+
+constexpr int kMaxMusaDims = 8;
+
+// Dtype codes the device kernels switch on; keep in sync with kernels/device.h.
+enum DCode : int {
+    F32 = 0,
+    F16 = 1,
+    BF16 = 2,
+    I32 = 3,
+    I64 = 4,
+    BOOL = 5,
+    F64 = 6,
+    I16 = 7,
+    U8 = 8,
+    I8 = 9,
+};
+
+// Strided operand geometry, layout-compatible with the device struct.
+struct Geo {
+    int nd = 1;
+    int64_t n = 0;
+    int64_t sizes[kMaxMusaDims] = {};
+    int64_t a_stride[kMaxMusaDims] = {};
+    int64_t b_stride[kMaxMusaDims] = {};
+    int64_t c_stride[kMaxMusaDims] = {};
+};
+
+std::optional<int> dtype_code(DType dtype);
+
+// Whether the backend computes this dtype natively on device ``index``.
+bool native_dtype(DType dtype, int index);
+
+// The floating types arithmetic runs in; a half or bfloat16 operand computes
+// in float32 and is rounded back.
+bool native_float(DType dtype, int index);
+
+// Allocate an uninitialised contiguous tensor on device ``index``.
+Tensor empty_on(const std::vector<int64_t>& sizes, DType dtype, int index);
+
+// ``t`` itself when contiguous, otherwise a contiguous copy on its device.
+Tensor contiguous_on_device(const Tensor& t);
+
+// Copy ``src`` into ``dst`` on one device (same dtype; either may be strided
+// or broadcast in the source).
+void strided_copy(const Tensor& dst, const Tensor& src);
+
+// ``t`` converted to ``dtype`` on its device; ``t`` itself when it already has
+// that dtype.
+Tensor to_dtype(const Tensor& t, DType dtype);
+
+// Broadcast shape of two operands.
+std::vector<int64_t> broadcast_shape(const std::vector<int64_t>& a,
+                                     const std::vector<int64_t>& b);
+
+// Geometry for a launch whose result has ``out``'s shape; source strides are
+// zero on broadcast axes.
+Geo make_geo(const Tensor& a, const Tensor& b, const Tensor& out);
+
+// Geometry for a unary launch.
+Geo make_geo(const Tensor& a, const Tensor& out);
+
+// Check the status a kernel launcher returned.
+void check_launch(int status, const char* name);
+
+extern "C" {
+int tp_musa_fill(void* dst, int dtype, double f, int64_t i, int64_t n, musaStream_t s);
+int tp_musa_copy_strided(void* dst, const void* src, int dtype, Geo g, musaStream_t s);
+int tp_musa_cast(void* dst, int dst_dtype, const void* src, int src_dtype, Geo g,
+                 musaStream_t s);
+int tp_musa_unary(void* dst, const void* src, int dtype, int op, int64_t n, musaStream_t s);
+int tp_musa_binary(void* dst, const void* a, const void* b, int dtype, int op, Geo g,
+                   musaStream_t s);
+int tp_musa_affine(void* dst, const void* src, int dtype, double alpha, double beta, int64_t n,
+                   musaStream_t s);
+int tp_musa_reduce_all(const void* src, void* dst, void* workspace, int dtype, int acc,
+                       int64_t n, int op, musaStream_t s);
+int tp_musa_reduce_dim(const void* src, void* dst, int dtype, int acc, int64_t outer,
+                       int64_t reduce, int64_t inner, int op, musaStream_t s);
+int tp_musa_softmax(const void* src, void* dst, int dtype, int64_t rows, int64_t cols, int log,
+                    musaStream_t s);
+}
+
+} // namespace musa
+} // namespace tensorplay
