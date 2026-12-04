@@ -252,7 +252,9 @@ Tensor silu_kernel(const Tensor& self) {
 }
 
 Tensor gelu_kernel(const Tensor& self, const std::string& approximate) {
-    if (approximate == "tanh" || approximate == "none") {
+    // The device kernel evaluates the tanh approximation; the exact erf form
+    // stays on the host until an erf kernel exists.
+    if (approximate == "tanh") {
         if (auto r = unary_native(self, std::nullopt, UN_GELU)) return *r;
     }
     return cpu_fallback::Kernel<"gelu", sig::gelu>::call(self, approximate);
