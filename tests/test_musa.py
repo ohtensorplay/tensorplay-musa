@@ -287,6 +287,87 @@ def test_logical_ops(dtype):
     assert tp.equal(tp.logical_not(da).cpu(), tp.logical_not(a))
 
 
+# -- indexing and selection --------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", DTYPES + [tp.int64, tp.bool])
+def test_index_select_all_dims(dtype):
+    if dtype == tp.int64:
+        a = tp.arange(60, dtype=tp.int64).reshape(3, 4, 5) - 7
+    elif dtype == tp.bool:
+        a = tp.arange(60).reshape(3, 4, 5) % 2 == 0
+    else:
+        a = rand(3, 4, 5, dtype=dtype)
+    da = a.to("musa")
+    for dim, count in ((0, 3), (1, 4), (2, 5), (-1, 5), (-3, 3)):
+        index = tp.tensor([count - 1, 0, count // 2], dtype=tp.int64)
+        got = tp.index_select(da, dim, index.to("musa"))
+        want = tp.index_select(a, dim, index)
+        assert got.dtype == a.dtype
+        assert tuple(got.shape) == tuple(want.shape)
+        assert tp.equal(got.cpu(), want)
+
+
+def test_index_select_noncontiguous():
+    a = rand(5, 4).t()
+    da = a.to("musa")
+    index = tp.tensor([1, 0, 2], dtype=tp.int64)
+    assert tp.equal(tp.index_select(da, 0, index.to("musa")).cpu(),
+                    tp.index_select(a, 0, index))
+    strided = tp.tensor([3, 4, 1, 2, 0], dtype=tp.int64)[::2]
+    assert not strided.is_contiguous()
+    assert tp.equal(tp.index_select(da, 1, strided.to("musa")).cpu(),
+                    tp.index_select(a, 1, strided))
+
+
+def test_index_select_int32_index():
+    a = rand(4, 6)
+    index = tp.tensor([3, 1, 0], dtype=tp.int32)
+    assert tp.equal(tp.index_select(a.to("musa"), 1, index.to("musa")).cpu(),
+                    tp.index_select(a, 1, index))
+
+
+@pytest.mark.parametrize("dtype", DTYPES + [tp.int64, tp.bool])
+def test_gather(dtype):
+    if dtype == tp.bool:
+        a = rand(4, 5) > 0
+        index = tp.tensor([[0, 1, 2, 3, 0], [2, 2, 2, 2, 2], [3, 0, 3, 0, 3]],
+                          dtype=tp.int64)
+    elif dtype == tp.int64:
+        a = tp.arange(20, dtype=tp.int64).reshape(4, 5) - 3
+        index = tp.tensor([[0, 1, 2, 3, 0], [2, 2, 2, 2, 2], [3, 0, 3, 0, 3]],
+                          dtype=tp.int64)
+    else:
+        a = rand(4, 5, dtype=dtype)
+        index = tp.tensor([[0, 1, 2, 3, 0], [2, 2, 2, 2, 2], [3, 0, 3, 0, 3]],
+                          dtype=tp.int64)
+    got = tp.gather(a.to("musa"), 0, index.to("musa"))
+    want = tp.gather(a, 0, index)
+    assert got.dtype == a.dtype
+    assert tp.equal(got.cpu(), want)
+
+    a3 = rand(2, 4, 3, dtype=dtype if dtype != tp.bool else tp.float32)
+    if dtype == tp.bool:
+        a3 = a3 > 0
+    index3 = tp.zeros(2, 4, 5, dtype=tp.int64) + tp.arange(5, dtype=tp.int64).reshape(1, 1, 5) % 3
+    assert tp.equal(tp.gather(a3.to("musa"), 2, index3.to("musa")).cpu(),
+                    tp.gather(a3, 2, index3))
+
+
+def test_embedding_forward_backward():
+    ref = tp.nn.Embedding(10, 6)
+    got = tp.nn.Embedding(10, 6)
+    got.load_state_dict(ref.state_dict())
+    got.to("musa")
+    ids = tp.tensor([[1, 2, 3], [4, 5, 1]], dtype=tp.int64)
+    y_ref = ref(ids)
+    y_got = got(ids.to("musa"))
+    close(y_got, y_ref)
+    y_ref.square().mean().backward()
+    y_got.square().mean().backward()
+    close(got.weight.grad, ref.weight.grad, scale=10.0)
+
+
 # -- autograd and end to end -------------------------------------------------
 
 @pytest.mark.parametrize("dtype", DTYPES)

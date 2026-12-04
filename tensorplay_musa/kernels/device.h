@@ -91,6 +91,7 @@ struct Geo {
     int64_t a_stride[8];
     int64_t b_stride[8];
     int64_t c_stride[8];
+    int64_t d_stride[8];
 };
 
 __device__ __forceinline__ int64_t geo_offset(const Geo& g, int64_t linear,

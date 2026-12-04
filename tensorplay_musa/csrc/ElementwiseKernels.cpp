@@ -498,6 +498,107 @@ Tensor logical_not_kernel(const Tensor& self) {
     return cpu_fallback::Kernel<"logical_not", sig::logical_not>::call(self);
 }
 
+// ================================================================ selection
+
+std::vector<int64_t> broadcast_shape3(const std::vector<int64_t>& a,
+                                      const std::vector<int64_t>& b,
+                                      const std::vector<int64_t>& c) {
+    return broadcast_shape(broadcast_shape(a, b), c);
+}
+
+Tensor scalar_on(const Scalar& value, DType dtype, int index) {
+    Tensor t = empty_on({1}, dtype, index);
+    t.fill_(value);
+    return t;
+}
+
+std::optional<Tensor> where_native(const Tensor& condition, const Tensor& self,
+                                   const Tensor& other) {
+    if (!condition.device().is_privateuse1() || !self.device().is_privateuse1() ||
+        !other.device().is_privateuse1()) {
+        return std::nullopt;
+    }
+    if (index_of(condition.device()) != index_of(self.device()) ||
+        index_of(self.device()) != index_of(other.device())) {
+        return std::nullopt;
+    }
+    if (condition.dtype() != DType::Bool) return std::nullopt;
+    const DType common = promoteTypes(self.dtype(), other.dtype());
+    const auto code = dtype_code(common);
+    if (!code || isComplexType(common)) return std::nullopt;
+
+    const std::vector<int64_t> shape =
+        broadcast_shape3(condition.sizes().vec(), self.sizes().vec(), other.sizes().vec());
+    const int index = index_of(self.device());
+    const Tensor result = empty_on(shape, common, index);
+    if (result.numel() == 0) return result;
+    const Tensor cond = contiguous_on_device(condition);
+    const Tensor left = to_dtype(contiguous_on_device(self), common);
+    const Tensor right = to_dtype(contiguous_on_device(other), common);
+    const Geo g = make_cond_geo(cond, left, right, result);
+    {
+        DeviceGuard guard(index);
+        check_launch(tp_musa_where(result.data_ptr(), cond.data_ptr(), left.data_ptr(),
+                                   right.data_ptr(), *code, g, stream(index)),
+                     "where");
+    }
+    return result;
+}
+
+Tensor where_kernel(const Tensor& condition, const Tensor& self, const Tensor& other) {
+    if (auto r = where_native(condition, self, other)) return *r;
+    return cpu_fallback::Kernel<"where.self", sig::where__self>::call(condition, self, other);
+}
+
+Tensor where_scalar_self_kernel(const Tensor& condition, const Scalar& self,
+                                const Tensor& other) {
+    if (condition.device().is_privateuse1() && other.device().is_privateuse1()) {
+        const DType common = result_type(self, other.dtype());
+        if (dtype_code(common) && !isComplexType(common)) {
+            const Tensor filled = scalar_on(self, common, index_of(other.device()));
+            if (auto r = where_native(condition, filled, other)) return *r;
+        }
+    }
+    return cpu_fallback::Kernel<"where.ScalarSelf", sig::where__ScalarSelf>::call(condition, self,
+                                                                                other);
+}
+
+Tensor where_scalar_other_kernel(const Tensor& condition, const Tensor& self,
+                                 const Scalar& other) {
+    if (condition.device().is_privateuse1() && self.device().is_privateuse1()) {
+        const DType common = result_type(other, self.dtype());
+        if (dtype_code(common) && !isComplexType(common)) {
+            const Tensor filled = scalar_on(other, common, index_of(self.device()));
+            if (auto r = where_native(condition, self, filled)) return *r;
+        }
+    }
+    return cpu_fallback::Kernel<"where.ScalarOther", sig::where__ScalarOther>::call(condition,
+                                                                                  self, other);
+}
+
+DType where_scalar_dtype(const Scalar& self, const Scalar& other) {
+    if (self.isComplex() || other.isComplex()) return promoteTypes(self.dtype(), other.dtype());
+    if (self.isFloatingPoint() || other.isFloatingPoint()) {
+        return self.dtype() == DType::Float64 || other.dtype() == DType::Float64
+                   ? DType::Float64
+                   : DType::Float32;
+    }
+    return DType::Int64;
+}
+
+Tensor where_scalar_kernel(const Tensor& condition, const Scalar& self, const Scalar& other) {
+    if (condition.device().is_privateuse1()) {
+        const DType common = where_scalar_dtype(self, other);
+        if (dtype_code(common) && !isComplexType(common)) {
+            const int index = index_of(condition.device());
+            const Tensor left = scalar_on(self, common, index);
+            const Tensor right = scalar_on(other, common, index);
+            if (auto r = where_native(condition, left, right)) return *r;
+        }
+    }
+    return cpu_fallback::Kernel<"where.Scalar", sig::where__Scalar>::call(condition, self, other);
+}
+
 #define TP_DEFINE_COMPARE(NAME, OPCODE)                                              \
     Tensor NAME##_tensor_kernel(const Tensor& self, const Tensor& other) {           \
         if (auto r = compare_native(self, other, OPCODE)) return *r;                 \
@@ -571,6 +672,11 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSAElementwiseKernels) {
     m.impl("logical_or", static_cast<sig::logical_or*>(&logical_or_kernel));
     m.impl("logical_xor", static_cast<sig::logical_xor*>(&logical_xor_kernel));
     m.impl("logical_not", static_cast<sig::logical_not*>(&logical_not_kernel));
+    m.impl("where.self", static_cast<sig::where__self*>(&where_kernel));
+    m.impl("where.ScalarSelf", static_cast<sig::where__ScalarSelf*>(&where_scalar_self_kernel));
+    m.impl("where.ScalarOther",
+           static_cast<sig::where__ScalarOther*>(&where_scalar_other_kernel));
+    m.impl("where.Scalar", static_cast<sig::where__Scalar*>(&where_scalar_kernel));
 }
 
 } // namespace musa

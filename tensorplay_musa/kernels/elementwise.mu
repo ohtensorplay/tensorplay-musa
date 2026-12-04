@@ -140,6 +140,80 @@ __device__ __forceinline__ bool compare_value(int op, T a, T b) {
     }
 }
 
+// Selects between two operands by a boolean condition, all three broadcast to
+// the result shape (the condition's strides ride in ``d_stride``).
+template <typename T>
+__global__ void where_kernel(void* dst, const void* condition, const void* a, const void* b,
+                             Geo g) {
+    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    const uint8_t* cond = static_cast<const uint8_t*>(condition);
+    const T* lhs = static_cast<const T*>(a);
+    const T* rhs = static_cast<const T*>(b);
+    T* out = static_cast<T*>(dst);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < g.n;
+         i += step) {
+        const int64_t ai = geo_offset(g, i, g.a_stride);
+        const int64_t bi = geo_offset(g, i, g.b_stride);
+        const int64_t di = geo_offset(g, i, g.d_stride);
+        const int64_t ci = geo_offset(g, i, g.c_stride);
+        out[ci] = cond[di] != 0 ? lhs[ai] : rhs[bi];
+    }
+}
+
+// Picks one plane of the input for every entry of a 1-D index: the output
+// replaces axis ``dim`` with the index length and borrows the output shape's
+// other coordinates unchanged.  ``g.a_stride`` carries the input strides.
+__device__ __forceinline__ int64_t pick_index(const void* index, int idx_dtype, int64_t at) {
+    return idx_dtype == I64 ? static_cast<const int64_t*>(index)[at]
+                            : static_cast<const int32_t*>(index)[at];
+}
+
+template <typename T>
+__global__ void index_select_kernel(void* dst, const void* src, const void* index,
+                                    int idx_dtype, int dim, Geo g) {
+    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    const T* in = static_cast<const T*>(src);
+    T* out = static_cast<T*>(dst);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < g.n;
+         i += step) {
+        int64_t offset = 0;
+        int64_t remainder = i;
+        for (int d = g.nd - 1; d >= 0; --d) {
+            const int64_t size = g.sizes[d];
+            int64_t coord = size == 0 ? 0 : remainder % size;
+            remainder = size == 0 ? 0 : remainder / size;
+            if (d == dim) coord = pick_index(index, idx_dtype, coord);
+            offset += coord * g.a_stride[d];
+        }
+        out[i] = in[offset];
+    }
+}
+
+// Gathers by an index of the output's own shape: the coordinate along ``dim``
+// comes from the index entry at the same output position, every other
+// coordinate follows the output position.
+template <typename T>
+__global__ void gather_kernel(void* dst, const void* src, const void* index, int idx_dtype,
+                              int dim, Geo g) {
+    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    const T* in = static_cast<const T*>(src);
+    T* out = static_cast<T*>(dst);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < g.n;
+         i += step) {
+        int64_t offset = 0;
+        int64_t remainder = i;
+        const int64_t picked = pick_index(index, idx_dtype, i);
+        for (int d = g.nd - 1; d >= 0; --d) {
+            const int64_t size = g.sizes[d];
+            int64_t coord = size == 0 ? 0 : remainder % size;
+            remainder = size == 0 ? 0 : remainder / size;
+            if (d == dim) coord = picked;
+            offset += coord * g.a_stride[d];
+        }
+        out[i] = in[offset];
+    }
+}
+
 template <typename T>
 __device__ __forceinline__ bool logical_truth(T v) {
     if constexpr (std::is_integral_v<T>) return v != 0;
@@ -310,6 +384,92 @@ extern "C" int tp_musa_compare(void* dst, const void* a, const void* b, int dtyp
         TP_COMPARE_CASE(I8, int8_t)
         TP_COMPARE_CASE(U8, uint8_t)
         TP_COMPARE_CASE(BOOL, bool)
+        default: return 1;
+    }
+    return static_cast<int>(musaGetLastError());
+}
+
+#define TP_INDEX_SELECT_CASE(name, type)                                      \
+    case name:                                                                \
+        index_select_kernel<type><<<grid, block, 0, s>>>(                     \
+            dst, src, index, idx_dtype, dim, g);                              \
+        break;
+
+extern "C" int tp_musa_index_select(void* dst, const void* src, const void* index, int dtype,
+                                    int idx_dtype, int dim, Geo g, musaStream_t s) {
+    if (g.n == 0) return 0;
+    const int block = 256;
+    const int grid = static_cast<int>((g.n + block - 1) / block < 4096
+                                          ? (g.n + block - 1) / block
+                                          : 4096);
+    if (idx_dtype == I64 || idx_dtype == I32) {
+        switch (dtype) {
+            TP_INDEX_SELECT_CASE(F32, float)
+            TP_INDEX_SELECT_CASE(F16, __half)
+            TP_INDEX_SELECT_CASE(BF16, __mt_bfloat16)
+            TP_INDEX_SELECT_CASE(I64, int64_t)
+            TP_INDEX_SELECT_CASE(I32, int32_t)
+            TP_INDEX_SELECT_CASE(I16, int16_t)
+            TP_INDEX_SELECT_CASE(I8, int8_t)
+            TP_INDEX_SELECT_CASE(U8, uint8_t)
+            TP_INDEX_SELECT_CASE(BOOL, bool)
+            default: return 1;
+        }
+    }
+    return static_cast<int>(musaGetLastError());
+}
+#define TP_GATHER_CASE(name, type)                                            \
+    case name:                                                                \
+        gather_kernel<type><<<grid, block, 0, s>>>(                            \
+            dst, src, index, idx_dtype, dim, g);                              \
+        break;
+
+extern "C" int tp_musa_gather(void* dst, const void* src, const void* index, int dtype,
+                              int idx_dtype, int dim, Geo g, musaStream_t s) {
+    if (g.n == 0) return 0;
+    const int block = 256;
+    const int grid = static_cast<int>((g.n + block - 1) / block < 4096
+                                          ? (g.n + block - 1) / block
+                                          : 4096);
+    if (idx_dtype == I64 || idx_dtype == I32) {
+        switch (dtype) {
+            TP_GATHER_CASE(F32, float)
+            TP_GATHER_CASE(F16, __half)
+            TP_GATHER_CASE(BF16, __mt_bfloat16)
+            TP_GATHER_CASE(I64, int64_t)
+            TP_GATHER_CASE(I32, int32_t)
+            TP_GATHER_CASE(I16, int16_t)
+            TP_GATHER_CASE(I8, int8_t)
+            TP_GATHER_CASE(U8, uint8_t)
+            TP_GATHER_CASE(BOOL, bool)
+            default: return 1;
+        }
+    }
+    return static_cast<int>(musaGetLastError());
+}
+#define TP_WHERE_CASE(name, type)                                             \
+    case name:                                                                 \
+        where_kernel<type><<<grid, block, 0, s>>>(dst, cond, a, b, g);        \
+        break;
+
+extern "C" int tp_musa_where(void* dst, const void* cond, const void* a, const void* b,
+                             int dtype, Geo g, musaStream_t s) {
+    if (g.n == 0) return 0;
+    const int block = 256;
+    const int grid = static_cast<int>((g.n + block - 1) / block < 4096
+                                          ? (g.n + block - 1) / block
+                                          : 4096);
+    switch (dtype) {
+        TP_WHERE_CASE(F32, float)
+        TP_WHERE_CASE(F64, double)
+        TP_WHERE_CASE(F16, __half)
+        TP_WHERE_CASE(BF16, __mt_bfloat16)
+        TP_WHERE_CASE(I32, int32_t)
+        TP_WHERE_CASE(I64, int64_t)
+        TP_WHERE_CASE(I16, int16_t)
+        TP_WHERE_CASE(I8, int8_t)
+        TP_WHERE_CASE(U8, uint8_t)
+        TP_WHERE_CASE(BOOL, bool)
         default: return 1;
     }
     return static_cast<int>(musaGetLastError());

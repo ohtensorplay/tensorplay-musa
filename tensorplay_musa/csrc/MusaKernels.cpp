@@ -167,6 +167,12 @@ Geo make_geo(const Tensor& a, const Tensor& b, const Tensor& out) {
     return g;
 }
 
+Geo make_cond_geo(const Tensor& cond, const Tensor& a, const Tensor& b, const Tensor& out) {
+    Geo g = make_geo(a, b, out);
+    broadcast_strides(cond, out.dim(), g.d_stride);
+    return g;
+}
+
 Geo make_geo(const Tensor& a, const Tensor& out) {
     Geo g;
     const auto sizes = out.sizes().vec();

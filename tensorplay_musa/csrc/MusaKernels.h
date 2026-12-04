@@ -39,6 +39,7 @@ struct Geo {
     int64_t a_stride[kMaxMusaDims] = {};
     int64_t b_stride[kMaxMusaDims] = {};
     int64_t c_stride[kMaxMusaDims] = {};
+    int64_t d_stride[kMaxMusaDims] = {};
 };
 
 // Pooling window geometry, layout-compatible with the device struct in
@@ -89,6 +90,7 @@ std::vector<int64_t> broadcast_shape(const std::vector<int64_t>& a,
 // Geometry for a launch whose result has ``out``'s shape; source strides are
 // zero on broadcast axes.
 Geo make_geo(const Tensor& a, const Tensor& b, const Tensor& out);
+Geo make_cond_geo(const Tensor& cond, const Tensor& a, const Tensor& b, const Tensor& out);
 
 // Geometry for a unary launch.
 Geo make_geo(const Tensor& a, const Tensor& out);
@@ -112,6 +114,12 @@ int tp_musa_compare_scalar(void* dst, const void* src, int dtype, int op, double
                            int64_t ivalue, int64_t n, musaStream_t s);
 int tp_musa_logical(void* dst, const void* a, const void* b, int dtype, int op, Geo g,
                     musaStream_t s);
+int tp_musa_where(void* dst, const void* cond, const void* a, const void* b, int dtype, Geo g,
+                  musaStream_t s);
+int tp_musa_index_select(void* dst, const void* src, const void* index, int dtype,
+                         int idx_dtype, int dim, Geo g, musaStream_t s);
+int tp_musa_gather(void* dst, const void* src, const void* index, int dtype, int idx_dtype,
+                   int dim, Geo g, musaStream_t s);
 int tp_musa_reduce_all(const void* src, void* dst, void* workspace, int dtype, int acc,
                        int64_t n, int op, musaStream_t s);
 int tp_musa_reduce_dim(const void* src, void* dst, int dtype, int acc, int64_t outer,
