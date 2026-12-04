@@ -492,3 +492,68 @@ def test_pooling_training_matches_host():
     assert abs(loss.item() - ref_loss.item()) <= 1e-3 * max(abs(ref_loss.item()), 1.0)
     for g, r in zip(got, ref_grads):
         assert (g - r).abs().max().item() <= 1e-4 * max(r.abs().max().item(), 1.0)
+
+
+# -- batch normalization -----------------------------------------------------
+
+BN_CASES = [
+    ("1d", (2, 4, 9), 4),
+    ("2d", (2, 4, 7, 9), 4),
+    ("3d", (2, 4, 3, 5, 6), 4),
+]
+
+
+def batch_norm_pair(kind, channels, dtype, affine):
+    cls = {"1d": tp.nn.BatchNorm1d, "2d": tp.nn.BatchNorm2d,
+           "3d": tp.nn.BatchNorm3d}[kind]
+    ref = cls(channels, affine=affine)
+    got = cls(channels, affine=affine)
+    ref.load_state_dict(got.state_dict())
+    got.to("musa")
+    if dtype != tp.float32:
+        ref.to(dtype)
+        got.to(dtype)
+    return ref, got
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("affine", [True, False])
+@pytest.mark.parametrize("kind,shape,channels", BN_CASES)
+def test_batch_norm_matches_host(dtype, affine, kind, shape, channels):
+    ref, got = batch_norm_pair(kind, channels, dtype, affine)
+    x = rand(*shape, dtype=tp.float32)
+    ref.train(True)
+    got.train(True)
+    close(got(x.to("musa").to(dtype)), ref(x.to(dtype)), dtype, scale=4.0)
+    # The running statistics are updated in place in training mode.
+    for dst, src in ((got.running_mean, ref.running_mean),
+                     (got.running_var, ref.running_var)):
+        assert dst.dtype == src.dtype
+        assert (dst.float().cpu() - src.float().cpu()).abs().max().item() <= 1e-4
+
+    ref.train(False)
+    got.train(False)
+    close(got(x.to("musa").to(dtype)), ref(x.to(dtype)), dtype, scale=4.0)
+
+
+@pytest.mark.parametrize("dtype", [tp.float32, tp.float16])
+@pytest.mark.parametrize("kind,shape,channels", BN_CASES)
+def test_batch_norm_training_matches_host(dtype, kind, shape, channels):
+    ref, got = batch_norm_pair(kind, channels, dtype, True)
+    x = rand(*shape, dtype=dtype)
+    ref.train(True)
+    got.train(True)
+    xc = x.clone().requires_grad_(True)
+    xm = x.to("musa").requires_grad_(True)
+    ref.zero_grad()
+    got.zero_grad()
+    want = ref(xc).square().mean()
+    have = got(xm).square().mean()
+    want.backward()
+    have.backward()
+    tol = 1e-4 if dtype == tp.float32 else 1e-2
+    assert abs(want.item() - have.item()) <= tol
+    for g, r in ((xm.grad, xc.grad),
+                 *zip([p.grad for p in got.parameters()],
+                      [p.grad for p in ref.parameters()])):
+        assert (g.float().cpu() - r.float().cpu()).abs().max().item() <= tol
