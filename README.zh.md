@@ -1,9 +1,14 @@
+<p align="center">
+  <img src="docs/musa.png" alt="MUSA" width="300">
+</p>
+
 # TensorPlay 摩尔线程 MUSA 后端
 
 [TensorPlay](https://github.com/lexing-2026/TensorPlay) 的摩尔线程 **MUSA**
 设备后端。它接入 TensorPlay 的私有设备槽（private-use device slot），为 MTT
 S80/S4000 及之后的显卡提供原生的内存分配器、逐元素与归约算子、muBLAS 矩阵乘，
-以及为尚未实现设备内核的算子提供主机回退。
+以及为尚未实现设备内核的算子提供主机回退。后端基于 MUSA SDK 的 muBLAS 做矩阵乘、
+muDNN 做神经网络层、MCCL 做分布式集合通信。
 
 ```python
 import tensorplay as tp
@@ -50,9 +55,10 @@ pip install -e .
 - 主机 C++ 编译器与 `mcc`。
 
 首次 `import tensorplay_musa` 会用系统编译器编译主机翻译单元、用 `mcc` 编译设备
-翻译单元，并把共享库缓存在 `~/.cache/tensorplay_extensions`。`TP_MUSA_ARCH`
-选择目标架构（默认 `mp_21`），`MAX_JOBS` 限制并行编译数，`TP_MUSA_MCC` 指定
-具体的 `mcc`。
+翻译单元，并把共享库缓存在 `~/.cache/tensorplay_extensions`。默认设备翻译单元
+会打包 `mcc` 支持的全部架构，运行时按显卡自动选择；设置 `TP_MUSA_ARCH`
+（例如 `mp_22`）可只编译单一架构。`MAX_JOBS` 限制并行编译数，`TP_MUSA_MCC`
+指定具体的 `mcc`。
 
 ## 设备管理
 

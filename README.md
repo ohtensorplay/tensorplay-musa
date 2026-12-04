@@ -1,10 +1,16 @@
+<p align="center">
+  <img src="docs/musa.png" alt="MUSA" width="300">
+</p>
+
 # TensorPlay MUSA backend
 
 A Moore Threads **MUSA** device backend for [TensorPlay](https://github.com/lexing-2026/TensorPlay).
 It plugs into TensorPlay's out-of-tree private-use device slot and gives MUSA
 GPUs (MTT S80/S4000 and later) a native memory allocator, native elementwise
 and reduction kernels, muBLAS matrix products and a host fallback for every
-operator that does not have a device kernel yet.
+operator that does not have a device kernel yet. The backend builds on the MUSA
+SDK's muBLAS for matrix products, muDNN for neural-network layers and MCCL for
+distributed collectives.
 
 ```python
 import tensorplay as tp
@@ -55,9 +61,11 @@ Requirements:
 
 The first `import tensorplay_musa` compiles the host translation units with the
 system compiler and the device translation units with `mcc`, then links a
-shared library into `~/.cache/tensorplay_extensions`. Set `TP_MUSA_ARCH` to
-target a different architecture (default `mp_21`), `MAX_JOBS` to bound the
-parallel compile, and `TP_MUSA_MCC` to point at a specific `mcc`.
+shared library into `~/.cache/tensorplay_extensions`. By default the device
+translation units carry a fat image for every architecture `mcc` supports and
+the runtime picks the one matching the card; set `TP_MUSA_ARCH` (for example
+`mp_22`) to build a single image for a known fleet. `MAX_JOBS` bounds the
+parallel compile and `TP_MUSA_MCC` points at a specific `mcc`.
 
 ## Device management
 
