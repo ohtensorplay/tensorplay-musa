@@ -147,8 +147,8 @@ def test_activations(dtype):
 @pytest.mark.parametrize("tb", [False, True])
 def test_mm_transposes(dtype, ta, tb):
     m, k, n = 7, 5, 6
-    a = rand(m, k, dtype=dtype)
-    b = rand(k, n, dtype=dtype)
+    a = rand(k, m, dtype=dtype) if ta else rand(m, k, dtype=dtype)
+    b = rand(n, k, dtype=dtype) if tb else rand(k, n, dtype=dtype)
     left = a.t() if ta else a
     right = b.t() if tb else b
     close(left.to("musa") @ right.to("musa"), left @ right, dtype, scale=8.0)
@@ -221,46 +221,32 @@ def test_squared_error_backward(dtype):
 
 
 def test_training_step_matches_host():
-    import tensorplay.nn as nn
-
     tp.manual_seed(0)
-    model = nn.Sequential(nn.Linear(16, 8), nn.ReLU(), nn.Linear(8, 1))
-    x = rand(32, 16)
-    y = rand(32, 1)
-
-    def step(tensors, lr):
-        params = [t for t in tensors]
-        opt = tp.optim.SGD(params, lr=lr)
-        out = model(x)
-        loss = ((out - y) ** 2).mean()
-        opt.zero_grad()
+    model = tp.nn.Sequential(tp.nn.Linear(12, 32), tp.nn.GELU(), tp.nn.Linear(32, 3))
+    x, target = tp.randn(16, 12), tp.randint(0, 3, (16,))
+    grads = {}
+    for device in ("cpu", "musa"):
+        m = model.to(device)
+        m.zero_grad()
+        loss = tp.nn.functional.cross_entropy(m(x.to(device)), target.to(device))
         loss.backward()
-        opt.step()
-        return loss.item()
-
-    # Same initial weights on both devices.
-    host_state = [p.detach().clone() for p in model.parameters()]
-
-    model.to("cpu")
-    host_loss = step([p for p in model.parameters()], 0.05)
-
-    model.to("musa")
-    with tp.no_grad():
-        for p, h in zip(model.parameters(), host_state):
-            p.copy_(h.to("musa"))
-    device_loss = step([p for p in model.parameters()], 0.05)
-
-    assert abs(host_loss - device_loss) <= 1e-4 * max(abs(host_loss), 1.0)
+        grads[device] = (loss.detach().cpu(), [p.grad.cpu() for p in m.parameters()])
+    ref_loss, ref_grads = grads["cpu"]
+    loss, got = grads["musa"]
+    assert abs(loss.item() - ref_loss.item()) < 1e-4
+    for g, r in zip(got, ref_grads):
+        assert (g - r).abs().max().item() < 1e-4
 
 
 def test_operator_without_musa_kernel_runs_on_host():
     a = rand(4, 6).to("musa")
-    # Sort has no device kernel yet; the fallback must return a MUSA tensor.
-    out = a.sort(dim=-1)
-    assert out.values.device.type == "musa"
-    tp.manual_seed(0)
-    ref = tp.randn(4, 6).sort(dim=-1)
-    assert tp.equal(out.values.cpu(), ref.values)
+    # Sort has no device kernel yet; the fallback must return MUSA tensors.
+    values, indices = a.sort(dim=-1)
+    assert values.device.type == "musa"
+    assert indices.device.type == "musa"
+    ref_values, ref_indices = a.cpu().sort(dim=-1)
+    assert tp.equal(values.cpu(), ref_values)
+    assert tp.equal(indices.cpu(), ref_indices)
 
 
 # -- memory ------------------------------------------------------------------

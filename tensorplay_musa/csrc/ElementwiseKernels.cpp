@@ -6,6 +6,7 @@
 #include "CpuFallback.h"
 #include "Dispatcher.h"
 #include "MusaKernels.h"
+#include "TypePromotion.h"
 #include "tensorplay/ops/KernelSignatures.h"
 
 namespace tensorplay {

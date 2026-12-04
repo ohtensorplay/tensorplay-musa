@@ -28,23 +28,6 @@ struct Operand {
     int64_t batch_stride = 0;  // in elements
 };
 
-bool dense_view(const Tensor& t) {
-    const auto sizes = t.sizes().vec();
-    const auto strides = t.strides();
-    if (sizes.size() != strides.size()) return false;
-    std::vector<size_t> order(sizes.size());
-    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-    std::sort(order.begin(), order.end(),
-              [&](size_t a, size_t b) { return strides[a] < strides[b]; });
-    int64_t expected = 1;
-    for (size_t i : order) {
-        if (sizes[i] == 1) continue;
-        if (strides[i] != expected) return false;
-        expected *= sizes[i];
-    }
-    return true;
-}
-
 // A matrix whose last two axes are a plain row- or column-major layout can be
 // handed to muBLAS without copying; anything else is made contiguous first.
 std::optional<Operand> as_operand(const Tensor& t) {
@@ -56,17 +39,16 @@ std::optional<Operand> as_operand(const Tensor& t) {
     int64_t batch = 1;
     for (int64_t i = 0; i < nd - 2; ++i) batch *= sizes[i];
 
-    const bool row_major = (strides[nd - 1] == 1 && (strides[nd - 2] == c || r == 1));
-    const bool col_major = (strides[nd - 2] == 1 && (strides[nd - 1] == r || c == 1));
-    if (nd == 2 && (row_major || col_major) && dense_view(t)) {
-        // Row-major memory is the transpose of what BLAS calls a column-major
-        // matrix of the same logical shape; a column-major tensor is read
-        // directly.
-        if (row_major) return Operand{t, false, batch, c, r * c};
-        return Operand{t, true, batch, r, r * c};
+    // A plain 2-D matrix needs no copies: row-major memory is the transpose
+    // of what BLAS calls a column-major matrix of the same logical shape, and
+    // a column-major tensor is read directly.
+    if (nd == 2) {
+        const bool row_major = (strides[1] == 1 && (strides[0] == c || r == 1));
+        const bool col_major = (strides[0] == 1 && (strides[1] == r || c == 1));
+        if (row_major) return Operand{t, false, 1, c, r * c};
+        if (col_major) return Operand{t, true, 1, r, r * c};
     }
     Tensor dense = contiguous_on_device(t);
-    const auto ds = dense.strides();
     const auto dsz = dense.sizes().vec();
     const int64_t dr = dsz[dsz.size() - 2], dc = dsz[dsz.size() - 1];
     return Operand{dense, false, batch, dc, dr * dc};
