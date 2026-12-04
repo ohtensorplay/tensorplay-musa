@@ -110,6 +110,13 @@ int tp_musa_reduce_all(const void* src, void* dst, void* workspace, int dtype, i
                        int64_t n, int op, musaStream_t s);
 int tp_musa_reduce_dim(const void* src, void* dst, int dtype, int acc, int64_t outer,
                        int64_t reduce, int64_t inner, int op, musaStream_t s);
+int tp_musa_row_stats(const void* src, void* mean, void* invstd, void* var, int dtype,
+                      int64_t rows, int64_t count, float eps, musaStream_t s);
+int tp_musa_channel_stats(const void* src, void* mean, void* invstd, void* var, int dtype,
+                          int64_t n, int64_t c, int64_t spatial, float eps, musaStream_t st);
+int tp_musa_channel_sums(const void* dy, const void* x, const float* mean, void* sum_dy,
+                         void* sum_dyx, int dtype, int64_t n, int64_t c, int64_t spatial,
+                         musaStream_t st);
 int tp_musa_softmax(const void* src, void* dst, int dtype, int64_t rows, int64_t cols, int log,
                     musaStream_t s);
 int tp_musa_pool_forward(const void* src, void* dst, int64_t* idx, int dtype, Pool p,

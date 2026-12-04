@@ -56,13 +56,31 @@ std::vector<int64_t> channel_shape(int64_t dims, int64_t channels) {
     return shape;
 }
 
-// Every axis but the channel one.
-std::vector<int64_t> batch_axes(int64_t dims) {
-    std::vector<int64_t> axes;
-    for (int64_t d = 0; d < dims; ++d) {
-        if (d != 1) axes.push_back(d);
+// Per-row mean, inverse standard deviation and (optionally) variance of a
+// packed (rows, count) float32 operand.  The kernel subtracts the row mean
+// before squaring, so the variance stays accurate for rows far from zero.
+struct RowStats {
+    Tensor mean;
+    Tensor invstd;
+    Tensor var;
+};
+
+RowStats row_stats(const Tensor& rows, int index, double eps, bool want_var) {
+    const int64_t n_rows = rows.numel() == 0 ? 0 : rows.size(0);
+    const int64_t count = rows.numel() == 0 ? 0 : rows.size(1);
+    RowStats out{empty_on({n_rows}, DType::Float32, index),
+                 empty_on({n_rows}, DType::Float32, index), Tensor()};
+    if (want_var) out.var = empty_on({n_rows}, DType::Float32, index);
+    if (n_rows > 0 && count > 0) {
+        DeviceGuard guard(index);
+        check_launch(tp_musa_row_stats(rows.data_ptr(), out.mean.data_ptr(),
+                                       out.invstd.data_ptr(),
+                                       want_var ? out.var.data_ptr() : nullptr,
+                                       *dtype_code(DType::Float32), n_rows, count,
+                                       static_cast<float>(eps), stream(index)),
+                     "row_stats");
     }
-    return axes;
+    return out;
 }
 
 // Copy a float32 gradient-style buffer into a caller's buffer, converting to
@@ -78,13 +96,26 @@ struct BatchStats {
 
 // The per-channel moments of ``x`` in float32, plus the variance the running
 // statistics are updated from.
-std::optional<std::tuple<BatchStats, Tensor>> compute_stats(const Tensor& x, double eps) {
-    const auto axes = batch_axes(x.dim());
-    const Tensor mean = x.mean(axes, true);
-    const Tensor centered = x.sub(mean);
-    const Tensor var = centered.square().mean(axes, true);
-    const Tensor invstd = var.add(Scalar(eps)).rsqrt();
-    return std::make_tuple(BatchStats{mean, invstd}, var);
+std::optional<std::tuple<BatchStats, Tensor>> compute_stats(const Tensor& xf, int index,
+                                                            double eps) {
+    const int64_t n = xf.size(0);
+    const int64_t channels = xf.size(1);
+    const int64_t spatial = xf.numel() / (n * channels);
+    if (n <= 0 || channels <= 0 || spatial <= 0) return std::nullopt;
+    Tensor mean = empty_on({channels}, DType::Float32, index);
+    Tensor invstd = empty_on({channels}, DType::Float32, index);
+    Tensor var = empty_on({channels}, DType::Float32, index);
+    {
+        DeviceGuard guard(index);
+        check_launch(tp_musa_channel_stats(xf.data_ptr(), mean.data_ptr(), invstd.data_ptr(),
+                                           var.data_ptr(), *dtype_code(DType::Float32), n,
+                                           channels, spatial, static_cast<float>(eps),
+                                           stream(index)),
+                     "channel_stats");
+    }
+    const auto shape = channel_shape(xf.dim(), channels);
+    return std::make_tuple(BatchStats{mean.reshape(shape), invstd.reshape(shape)},
+                           var.reshape(shape));
 }
 
 // The moments an inference pass normalizes with, read from running statistics.
@@ -130,7 +161,7 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> batch_norm_forward(
 
     Tensor mean, invstd, var;
     if (training) {
-        auto stats = compute_stats(xf, eps);
+        auto stats = compute_stats(xf, index, eps);
         if (!stats) return std::nullopt;
         mean = std::get<0>(*stats).mean;
         invstd = std::get<0>(*stats).invstd;
@@ -233,7 +264,7 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> batch_norm_backward(
                                                      DType::Float32))
                            .reshape(shaped);
     } else if (training) {
-        auto computed = compute_stats(xf, eps);
+        auto computed = compute_stats(xf, index, eps);
         if (!computed) return std::nullopt;
         stats = std::get<0>(*computed);
     } else {
@@ -241,12 +272,22 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> batch_norm_backward(
                               param_f32(running_var, channels, index, 0.0), channels, nd, eps);
     }
 
-    const auto axes = batch_axes(nd);
     const int64_t count = input.numel() / channels;
     const auto shaped = channel_shape(nd, channels);
     const Tensor xmu = xf.sub(stats.mean);
-    const Tensor sum_dy = dy.sum(axes, true);
-    const Tensor sum_dy_xmu = dy.mul(xmu).sum(axes, true);
+    Tensor sum_dy_flat = empty_on({channels}, DType::Float32, index);
+    Tensor sum_dyx_flat = empty_on({channels}, DType::Float32, index);
+    {
+        DeviceGuard guard(index);
+        check_launch(tp_musa_channel_sums(dy.data_ptr(), xf.data_ptr(),
+                                          static_cast<const float*>(stats.mean.data_ptr()),
+                                          sum_dy_flat.data_ptr(), sum_dyx_flat.data_ptr(),
+                                          *dtype_code(DType::Float32), input.size(0), channels,
+                                          count / input.size(0), stream(index)),
+                     "channel_sums");
+    }
+    const Tensor sum_dy = sum_dy_flat.reshape(shaped);
+    const Tensor sum_dy_xmu = sum_dyx_flat.reshape(shaped);
     const Tensor w = param_f32(weight, channels, index, 1.0).reshape(shaped);
 
     Tensor dxf;
@@ -334,15 +375,17 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> layer_norm_forward(
     }
 
     impl::ExcludeDispatchKeyGuard no_autograd(DispatchKeySet::autograd_keys());
-    const int64_t axis = input.dim() - static_cast<int64_t>(normalized_shape.size());
-    const auto axes = range(axis, input.dim());
 
     const Tensor x = contiguous_on_device(input);
     const Tensor xf = contiguous_on_device(to_dtype(x, DType::Float32));
-    const Tensor mean = xf.mean(axes, true);
+    int64_t inner = 1;
+    for (int64_t s : normalized_shape) inner *= s;
+    const int64_t outer = xf.numel() / inner;
+    const RowStats moments = row_stats(xf.reshape({outer, inner}), index, eps, false);
+    const auto shape = stats_shape(input, normalized_shape);
+    const Tensor mean = moments.mean.reshape(shape);
+    const Tensor rstd = moments.invstd.reshape(shape);
     const Tensor centered = xf.sub(mean);
-    const Tensor var = centered.square().mean(axes, true);
-    const Tensor rstd = var.add(Scalar(eps)).rsqrt();
     const Tensor xhat = centered.mul(rstd);
     const Tensor w = affine_f32(weight, normalized_shape, index, 1.0);
     const Tensor b = affine_f32(bias, normalized_shape, index, 0.0);
@@ -393,9 +436,10 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> layer_norm_backward(
         contiguous_on_device(to_dtype(contiguous_on_device(grad_output), DType::Float32));
     const auto axes = range(axis, input.dim());
     if (!have_saved) {
-        mean = xf.mean(axes, true);
-        const Tensor var = xf.sub(mean).square().mean(axes, true);
-        rstd = var.add(Scalar(eps)).rsqrt();
+        const RowStats moments = row_stats(xf.reshape({outer, inner}), index, eps, false);
+        const auto shape = stats_shape(input, normalized_shape);
+        mean = moments.mean.reshape(shape);
+        rstd = moments.invstd.reshape(shape);
     }
     const Tensor xhat = xf.sub(mean).mul(rstd);
     const Tensor w = affine_f32(weight, normalized_shape, index, 1.0);

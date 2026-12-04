@@ -21,7 +21,9 @@ need, then widens native coverage. This file tracks that order.
   gradients, and the maximum's winning positions.
 - Normalization: `batch_norm` with running-statistic updates and
   `save_mean`/`save_invstd`, `layer_norm`, `group_norm` and `instance_norm`,
-  and their gradients, composed from device elementwise and reduction kernels.
+  and their gradients.  Statistics use fused per-channel and per-row kernels
+  that subtract the mean before squaring, so no normalization step leaves the
+  device and no full-size intermediate is materialized for the moments.
 - Host fallback registration for every remaining operator.
 - Profiler integration: per-operation device time from stream events, and
   kernel/copy/fill tracing through MUPTI, each kernel joined to the operation
