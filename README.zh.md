@@ -37,7 +37,7 @@ print(y.item())
 | 池化 | `max_pool1d/2d/3d`、`avg_pool1d/2d/3d`、自适应形式及反向 | 设备窗口内核 |
 | 归一化 | `batch_norm`、`layer_norm`、`group_norm`、`instance_norm` 及其反向、运行统计量 | 由设备端逐元素与归约内核组合 |
 | 比较 | `eq`、`ne`、`lt`、`le`、`gt`、`ge` 的张量与标量形式、`logical_and/or/xor/not` | 支持广播的设备端比较内核 |
-| 索引 | `index_select`、`gather`、`masked_select`、`masked_scatter`、`where` | 支持广播与确定性块扫描的设备端内核 |
+| 索引 | `index_select`、`gather`、`masked_select`、`masked_scatter`、`where`、`scatter`、`scatter_add`、`scatter_reduce` 求和 | 支持广播、原子累加与确定性块扫描的设备端内核 |
 
 其余算子——高级散射及其反向等——由 TensorPlay 的通用主机回退
 执行：输入拷到主机、运行 CPU 内核、结果拷回设备。结果正确但速度慢；后续用

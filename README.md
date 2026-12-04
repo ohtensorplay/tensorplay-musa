@@ -39,7 +39,7 @@ print(y.item())
 | Pooling | `max_pool1d/2d/3d`, `avg_pool1d/2d/3d`, adaptive forms, gradients | device window kernels |
 | Normalization | `batch_norm`, `layer_norm`, `group_norm`, `instance_norm`, their gradients, running statistics | composed from device elementwise and reduction kernels |
 | Comparisons | `eq`, `ne`, `lt`, `le`, `gt`, `ge` tensor and scalar forms, `logical_and/or/xor/not` | device comparison kernels with broadcasting |
-| Indexing | `index_select`, `gather`, `masked_select`, `masked_scatter`, `where` | device kernels with broadcasting and deterministic block scans |
+| Indexing | `index_select`, `gather`, `masked_select`, `masked_scatter`, `where`, `scatter`, `scatter_add`, `scatter_reduce` sums | device kernels with broadcasting, atomic accumulation and deterministic block scans |
 
 Everything else — advanced scatters, their
 backwards, and so on — is served by TensorPlay's generic host fallback: inputs

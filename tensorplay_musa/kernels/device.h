@@ -94,6 +94,17 @@ struct Geo {
     int64_t d_stride[8];
 };
 
+// Scatter geometry: the index is [outer][dim][inner] and one work item maps
+// one index entry to one destination slice position.
+struct Scatter {
+    int64_t n;
+    int64_t outer;
+    int64_t dim;
+    int64_t inner;
+    int64_t self_dim;
+    int64_t self_inner;
+};
+
 __device__ __forceinline__ int64_t geo_offset(const Geo& g, int64_t linear,
                                               const int64_t* strides) {
     int64_t offset = 0;

@@ -451,6 +451,73 @@ def test_masked_select_gradient():
     close(mx.grad, x.grad, scale=10.0)
 
 
+@pytest.mark.parametrize("dtype", DTYPES + [tp.int64, tp.int32])
+def test_scatter_assign(dtype):
+    if dtype == tp.int64:
+        base = tp.arange(60, dtype=tp.int64).reshape(3, 5, 4)
+    elif dtype == tp.int32:
+        base = tp.arange(60, dtype=tp.int32).reshape(3, 5, 4)
+    else:
+        base = rand(3, 5, 4, dtype=dtype)
+    src = (tp.arange(60).reshape(3, 5, 4) + 100).to(dtype)
+    index = (tp.arange(60).reshape(3, 5, 4) % 5).to(tp.int64)
+    for dim, size in ((1, 5), (-2, 5)):
+        got = tp.scatter(base.to("musa"), dim, index.to("musa"), src.to("musa"))
+        want = tp.scatter(base, dim, index, src)
+        assert got.dtype == base.dtype
+        assert tp.equal(got.cpu(), want)
+
+    flat = tp.scatter(base.to("musa"), 0, (tp.arange(60).reshape(3, 5, 4) % 3).to(tp.int64)
+                      .to("musa"), src.to("musa"))
+    assert tp.equal(flat.cpu(), tp.scatter(base, 0,
+                                           (tp.arange(60).reshape(3, 5, 4) % 3).to(tp.int64),
+                                           src))
+
+    scalar = tp.scatter(base.to("musa"), 0,
+                        (tp.arange(60).reshape(3, 5, 4) % 3).to(tp.int64).to("musa"), 7.5)
+    assert tp.equal(scalar.cpu(), tp.scatter(base, 0,
+                                             (tp.arange(60).reshape(3, 5, 4) % 3).to(tp.int64),
+                                             7.5))
+
+
+@pytest.mark.parametrize("dtype", DTYPES + [tp.int64])
+def test_scatter_add(dtype):
+    if dtype == tp.int64:
+        base = tp.arange(24, dtype=tp.int64).reshape(4, 6)
+    else:
+        base = rand(4, 6, dtype=dtype)
+    index = tp.tensor([[0, 3, 1, 5], [2, 0, 4, 1], [3, 5, 0, 2], [1, 2, 3, 4]],
+                      dtype=tp.int64)
+    src = tp.arange(16).reshape(4, 4).to(dtype)
+    close(tp.scatter_add(base.to("musa"), 1, index.to("musa"), src.to("musa")),
+          tp.scatter_add(base, 1, index, src), scale=10.0)
+
+    repeated = tp.tensor([[0, 0, 0], [1, 1, 1]], dtype=tp.int64)
+    loose = tp.arange(6).reshape(2, 3).to(dtype)
+    base2 = tp.zeros(2, 3).to(dtype)
+    close(tp.scatter_add(base2.to("musa"), 1, repeated.to("musa"), loose.to("musa")),
+          tp.scatter_add(base2, 1, repeated, loose), scale=10.0)
+
+
+def test_scatter_inplace_and_reduce():
+    base = rand(3, 4)
+    index = (tp.arange(12).reshape(3, 4) % 4).to(tp.int64)
+    src = rand(3, 4)
+    host = base.clone()
+    host.scatter_(1, index, src)
+    device = base.to("musa")
+    device.scatter_(1, index.to("musa"), src.to("musa"))
+    assert tp.equal(device.cpu(), host)
+
+    reduce_index = tp.tensor([[0, 1, 2, 3, 4], [4, 3, 2, 1, 0], [1, 1, 1, 1, 1]],
+                             dtype=tp.int64)
+    b = rand(3, 5)
+    s = rand(3, 5)
+    close(tp.scatter_reduce(b.to("musa"), 1, reduce_index.to("musa"), s.to("musa"), "sum",
+                            include_self=True),
+          tp.scatter_reduce(b, 1, reduce_index, s, "sum", include_self=True), scale=10.0)
+
+
 # -- autograd and end to end -------------------------------------------------
 
 @pytest.mark.parametrize("dtype", DTYPES)

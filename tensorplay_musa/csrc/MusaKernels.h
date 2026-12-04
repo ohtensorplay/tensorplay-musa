@@ -42,6 +42,16 @@ struct Geo {
     int64_t d_stride[kMaxMusaDims] = {};
 };
 
+// Scatter geometry, layout-compatible with the device struct.
+struct Scatter {
+    int64_t n = 0;
+    int64_t outer = 1;
+    int64_t dim = 0;
+    int64_t inner = 1;
+    int64_t self_dim = 0;
+    int64_t self_inner = 1;
+};
+
 // Pooling window geometry, layout-compatible with the device struct in
 // kernels/pool.mu.  Up to three spatial axes; hidden axes carry in=out=k=1.
 struct Pool {
@@ -131,6 +141,8 @@ int tp_musa_masked_select(void* dst, const void* src, const void* mask, int dtyp
                           const void* offsets, musaStream_t s);
 int tp_musa_masked_scatter(void* dst, const void* src, const void* mask, int dtype, Geo g,
                            const void* offsets, musaStream_t s);
+int tp_musa_scatter(void* dst, const void* src, const void* index, int dtype, int idx_dtype,
+                    int add, Scatter sc, musaStream_t s);
 int tp_musa_reduce_all(const void* src, void* dst, void* workspace, int dtype, int acc,
                        int64_t n, int op, musaStream_t s);
 int tp_musa_reduce_dim(const void* src, void* dst, int dtype, int acc, int64_t outer,

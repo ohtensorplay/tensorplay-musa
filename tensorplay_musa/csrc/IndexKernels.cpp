@@ -209,6 +209,113 @@ Tensor masked_scatter_kernel(const Tensor& self, const Tensor& mask, const Tenso
     return result;
 }
 
+bool scatter_add_dtype_ok(DType dtype) {
+    return dtype == DType::Float32 || dtype == DType::Float16 ||
+           dtype == DType::Int32 || dtype == DType::Int64;
+}
+
+std::optional<Tensor> scatter_native(const Tensor& self, int64_t dim, const Tensor& index,
+                                     const Tensor& source, bool add) {
+    if (!index_device_ok(self) || !index_device_ok(index) || !index_device_ok(source) ||
+        index_of(self.device()) != index_of(index.device()) ||
+        index_of(self.device()) != index_of(source.device()) ||
+        index.dtype() != DType::Int64) {
+        return std::nullopt;
+    }
+    const auto axis = normalize_dim(dim, self.dim());
+    const auto code = dtype_code(self.dtype());
+    if (!axis || !code || index.dim() != self.dim()) return std::nullopt;
+    if (add && !scatter_add_dtype_ok(self.dtype())) return std::nullopt;
+
+    const std::vector<int64_t> idx_shape = index.sizes().vec();
+    Tensor grown;
+    if (source.numel() == 1) {
+        grown = source.expand(idx_shape);
+    } else {
+        const auto shape = checked_broadcast(source.sizes().vec(), idx_shape);
+        if (!shape || *shape != idx_shape) return std::nullopt;
+        grown = source.expand(idx_shape);
+    }
+
+    const int index_device = index_of(self.device());
+    Scatter sc;
+    for (int64_t d = 0; d < *axis; ++d) sc.outer *= idx_shape[static_cast<size_t>(d)];
+    sc.dim = idx_shape[static_cast<size_t>(*axis)];
+    for (int64_t d = *axis + 1; d < self.dim(); ++d) {
+        sc.inner *= idx_shape[static_cast<size_t>(d)];
+        sc.self_inner *= self.size(d);
+    }
+    sc.n = sc.outer * sc.dim * sc.inner;
+    sc.self_dim = self.size(*axis);
+
+    const Tensor dense = contiguous_on_device(self);
+    Tensor result = empty_on(self.sizes().vec(), self.dtype(), index_device);
+    copy_on_device(result.data_ptr(), dense.data_ptr(),
+                   static_cast<size_t>(result.numel()) * elementSize(self.dtype()), index_device);
+    if (sc.n == 0) return result;
+
+    const Tensor values = to_dtype(contiguous_on_device(grown), self.dtype());
+    const Tensor picks = contiguous_on_device(index);
+    {
+        DeviceGuard guard(index_device);
+        check_launch(tp_musa_scatter(result.data_ptr(), values.data_ptr(), picks.data_ptr(),
+                                     *code, I64, add ? 1 : 0, sc, stream(index_device)),
+                     add ? "scatter_add" : "scatter");
+    }
+    return result;
+}
+
+Tensor scatter_src_kernel(const Tensor& self, int64_t dim, const Tensor& index,
+                          const Tensor& src) {
+    if (auto r = scatter_native(self, dim, index, src, false)) return *r;
+    return cpu_fallback::Kernel<"scatter.src", sig::scatter__src>::call(self, dim, index, src);
+}
+
+Tensor scatter_value_kernel(const Tensor& self, int64_t dim, const Tensor& index,
+                            const Scalar& value) {
+    const Tensor full = Tensor::full({}, value, self.dtype(), self.device());
+    if (auto r = scatter_native(self, dim, index, full, false)) return *r;
+    return cpu_fallback::Kernel<"scatter.value", sig::scatter__value>::call(self, dim, index,
+                                                                             value);
+}
+
+Tensor& scatter_inplace_src_kernel(Tensor& self, int64_t dim, const Tensor& index,
+                                   const Tensor& src) {
+    if (auto r = scatter_native(self, dim, index, src, false)) {
+        self.copy_(*r);
+        return self;
+    }
+    return cpu_fallback::Kernel<"scatter_.src", sig::scatter___src>::call(self, dim, index,
+                                                                          src);
+}
+
+Tensor& scatter_inplace_value_kernel(Tensor& self, int64_t dim, const Tensor& index,
+                                     const Scalar& value) {
+    const Tensor full = Tensor::full({}, value, self.dtype(), self.device());
+    if (auto r = scatter_native(self, dim, index, full, false)) {
+        self.copy_(*r);
+        return self;
+    }
+    return cpu_fallback::Kernel<"scatter_.value", sig::scatter___value>::call(self, dim, index,
+                                                                              value);
+}
+
+Tensor scatter_add_kernel(const Tensor& self, int64_t dim, const Tensor& index,
+                          const Tensor& src) {
+    if (auto r = scatter_native(self, dim, index, src, true)) return *r;
+    return cpu_fallback::Kernel<"scatter_add", sig::scatter_add>::call(self, dim, index, src);
+}
+
+Tensor& scatter_add_inplace_kernel(Tensor& self, int64_t dim, const Tensor& index,
+                                   const Tensor& src) {
+    if (auto r = scatter_native(self, dim, index, src, true)) {
+        self.copy_(*r);
+        return self;
+    }
+    return cpu_fallback::Kernel<"scatter_add_", sig::scatter_add_>::call(self, dim, index,
+                                                                         src);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSAIndexKernels) {
@@ -216,6 +323,12 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSAIndexKernels) {
     m.impl("gather", static_cast<sig::gather*>(&gather_kernel));
     m.impl("masked_select", static_cast<sig::masked_select*>(&masked_select_kernel));
     m.impl("masked_scatter", static_cast<sig::masked_scatter*>(&masked_scatter_kernel));
+    m.impl("scatter.src", static_cast<sig::scatter__src*>(&scatter_src_kernel));
+    m.impl("scatter.value", static_cast<sig::scatter__value*>(&scatter_value_kernel));
+    m.impl("scatter_.src", static_cast<sig::scatter___src*>(&scatter_inplace_src_kernel));
+    m.impl("scatter_.value", static_cast<sig::scatter___value*>(&scatter_inplace_value_kernel));
+    m.impl("scatter_add", static_cast<sig::scatter_add*>(&scatter_add_kernel));
+    m.impl("scatter_add_", static_cast<sig::scatter_add_*>(&scatter_add_inplace_kernel));
 }
 
 } // namespace musa
