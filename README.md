@@ -37,8 +37,9 @@ print(y.item())
 | Matrix products | `mm`, `bmm`, `matmul`, `addmm`, `linear` | muBLAS (`mublasGemmEx`) |
 | Convolutions | `conv1d/2d/3d`, `conv_transpose1d/2d/3d`, their gradients | muDNN descriptors and algorithms |
 | Pooling | `max_pool1d/2d/3d`, `avg_pool1d/2d/3d`, adaptive forms, gradients | device window kernels |
+| Normalization | `batch_norm`, `layer_norm`, `group_norm`, `instance_norm`, their gradients, running statistics | composed from device elementwise and reduction kernels |
 
-Everything else — normalization, indexing, their
+Everything else — indexing, comparisons, their
 backwards, and so on — is served by TensorPlay's generic host fallback: inputs
 move to the host, the CPU kernel runs, and the result moves back. That is
 correct but slow; the plan is to replace the fallback piecewise with muDNN and

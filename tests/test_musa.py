@@ -557,3 +557,131 @@ def test_batch_norm_training_matches_host(dtype, kind, shape, channels):
                  *zip([p.grad for p in got.parameters()],
                       [p.grad for p in ref.parameters()])):
         assert (g.float().cpu() - r.float().cpu()).abs().max().item() <= tol
+
+
+
+# -- layer, group and instance normalization ---------------------------------
+
+LN_CASES = [
+    ((2, 5, 7), [7]),
+    ((2, 5, 7), [5, 7]),
+    ((2, 3, 4, 6), [4, 6]),
+    ((2, 3, 4, 6), [6]),
+]
+
+GN_CASES = [
+    ((2, 6, 5, 7), 3),
+    ((2, 6, 5, 7), 2),
+    ((2, 6, 5, 7), 6),
+    ((2, 6, 11), 2),
+]
+
+
+def norm_pair(cls, args, dtype, affine):
+    ref = cls(*args, elementwise_affine=affine) if cls is tp.nn.LayerNorm \
+        else cls(*args, affine=affine)
+    got = cls(*args, elementwise_affine=affine) if cls is tp.nn.LayerNorm \
+        else cls(*args, affine=affine)
+    ref.load_state_dict(got.state_dict())
+    got.to("musa")
+    if dtype != tp.float32:
+        got.to(dtype)
+    return ref, got
+
+
+def norm_backward(ref, got, x, dtype, affine):
+    # The host reference runs the same operand width as the device module.
+    if dtype != tp.float32:
+        ref = ref.to(dtype)
+    xc = x.clone().requires_grad_(True)
+    xm = x.to("musa").requires_grad_(True)
+    ref.zero_grad()
+    got.zero_grad()
+    want = ref(xc).square().mean()
+    have = got(xm).square().mean()
+    want.backward()
+    have.backward()
+    tol = TOL[dtype] * 10
+    assert abs(want.item() - have.item()) <= tol
+    assert (xm.grad.float().cpu() - xc.grad.float().cpu()).abs().max().item() <= tol
+    if affine:
+        for a, b in zip([p.grad for p in got.parameters()],
+                        [p.grad for p in ref.parameters()]):
+            assert (a.float().cpu() - b.float().cpu()).abs().max().item() <= tol
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("affine", [True, False])
+@pytest.mark.parametrize("shape,norm_shape", LN_CASES)
+def test_layer_norm_matches_host(dtype, affine, shape, norm_shape):
+    ref, got = norm_pair(tp.nn.LayerNorm, (norm_shape,), dtype, affine)
+    x = rand(*shape, dtype=dtype)
+    if dtype == tp.float32:
+        close(got(x.to("musa")), ref(x), dtype, scale=4.0)
+    else:
+        # The float32 host reference reads the same values in its own width.
+        close(got(x.to("musa")), ref(x.float()), dtype, scale=4.0)
+    norm_backward(ref, got, x, dtype, affine)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("affine", [True, False])
+@pytest.mark.parametrize("shape,groups", GN_CASES)
+def test_group_norm_matches_host(dtype, affine, shape, groups):
+    ref, got = norm_pair(tp.nn.GroupNorm, (groups, shape[1]), dtype, affine)
+    x = rand(*shape, dtype=dtype)
+    if dtype == tp.float32:
+        close(got(x.to("musa")), ref(x), dtype, scale=4.0)
+        norm_backward(ref, got, x, dtype, affine)
+    else:
+        # The host has no reduced-precision group norm; compare with a float32
+        # reference over the same values, which bounds the rounding error.
+        ref32 = tp.nn.GroupNorm(groups, shape[1], affine=affine)
+        ref32.load_state_dict(ref.state_dict())
+        close(got(x.to("musa")).float(), ref32(x.float()), dtype, scale=4.0)
+
+
+def instance_args(x, params, use_input_stats, device):
+    w, b, rm, rv = params
+    return dict(
+        input=x.to(device),
+        running_mean=rm.to(device),
+        running_var=rv.to(device),
+        weight=None if w is None else w.to(device),
+        bias=None if b is None else b.to(device),
+        use_input_stats=use_input_stats,
+        momentum=0.1,
+        eps=1e-5,
+    )
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("affine", [True, False])
+@pytest.mark.parametrize("use_input_stats", [True, False])
+def test_instance_norm_matches_host(dtype, affine, use_input_stats):
+    x = rand(3, 4, 5, 6, dtype=dtype)
+    tp.manual_seed(7)
+    c = x.size(1)
+    w = tp.randn(c).to(dtype) if affine else None
+    b = tp.randn(c).to(dtype) if affine else None
+    rm = tp.randn(c).to(dtype) * 0.1
+    rv = tp.rand(c).to(dtype) + 0.5
+    params = (w, b, rm, rv)
+    want = tp.nn.functional.instance_norm(
+        **instance_args(x, params, use_input_stats, "cpu"))
+    have = tp.nn.functional.instance_norm(
+        **instance_args(x, params, use_input_stats, "musa"))
+    close(have, want, dtype, scale=4.0)
+
+    if dtype != tp.float32 or not use_input_stats:
+        return
+    xc = x.clone().requires_grad_(True)
+    xm = x.to("musa").requires_grad_(True)
+    want = tp.nn.functional.instance_norm(
+        **instance_args(xc, params, use_input_stats, "cpu"))
+    have = tp.nn.functional.instance_norm(
+        **instance_args(xm, params, use_input_stats, "musa"))
+    want.square().mean().backward()
+    have.square().mean().backward()
+    tol = TOL[dtype] * 10
+    assert (xm.grad.float().cpu() - xc.grad.float().cpu()).abs().max().item() <= tol

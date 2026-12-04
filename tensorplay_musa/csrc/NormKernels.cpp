@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <ranges>
 #include <tuple>
 #include <vector>
 
@@ -45,12 +46,6 @@ Tensor param_f32(const std::optional<Tensor>& p, int64_t channels, int index, do
     }
     Tensor out = empty_on({channels}, DType::Float32, index);
     out.fill_(Scalar(fill));
-    return out;
-}
-
-Tensor filled(const std::vector<int64_t>& sizes, DType dtype, int index, double value) {
-    Tensor out = empty_on(sizes, dtype, index);
-    out.fill_(Scalar(value));
     return out;
 }
 
@@ -277,6 +272,491 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> batch_norm_backward(
     return std::make_tuple(grad_input, grad_weight, grad_bias);
 }
 
+// ============================================================== layer norm
+
+// The shape of the saved moments: the input shape with the trailing
+// normalized extents set to one.
+std::vector<int64_t> stats_shape(const Tensor& input, const std::vector<int64_t>& normalized_shape) {
+    std::vector<int64_t> shape = input.sizes().vec();
+    const size_t first = shape.size() - normalized_shape.size();
+    std::fill(shape.begin() + static_cast<std::ptrdiff_t>(first), shape.end(), 1);
+    return shape;
+}
+
+std::vector<int64_t> range(int64_t begin, int64_t end) {
+    std::vector<int64_t> out;
+    for (int64_t i = begin; i < end; ++i) out.push_back(i);
+    return out;
+}
+
+bool normalized_shape_ok(const Tensor& input, const std::vector<int64_t>& normalized_shape) {
+    if (normalized_shape.empty() || normalized_shape.size() > input.dim()) return false;
+    const int64_t axis = input.dim() - static_cast<int64_t>(normalized_shape.size());
+    for (size_t i = 0; i < normalized_shape.size(); ++i) {
+        if (input.size(axis + static_cast<int64_t>(i)) != normalized_shape[i]) return false;
+    }
+    for (int64_t s : normalized_shape) {
+        if (s <= 0) return false;
+    }
+    return true;
+}
+
+// An affine parameter of a layer norm: exactly the normalized shape.
+bool affine_ok(const std::optional<Tensor>& p, const std::vector<int64_t>& normalized_shape,
+               int index, DType input_dtype) {
+    if (!p.has_value() || !p->defined()) return true;
+    if (!p->device().is_privateuse1() || index_of(p->device()) != index) return false;
+    if (p->sizes().vec() != normalized_shape) return false;
+    if (input_dtype == DType::Float32) return p->dtype() == DType::Float32;
+    return p->dtype() == DType::Float32 || p->dtype() == input_dtype;
+}
+
+Tensor affine_f32(const std::optional<Tensor>& p, const std::vector<int64_t>& normalized_shape,
+                  int index, double fill) {
+    if (p.has_value() && p->defined()) {
+        return contiguous_on_device(to_dtype(contiguous_on_device(*p), DType::Float32));
+    }
+    Tensor out = empty_on(normalized_shape, DType::Float32, index);
+    out.fill_(Scalar(fill));
+    return out;
+}
+
+std::optional<std::tuple<Tensor, Tensor, Tensor>> layer_norm_forward(
+    const Tensor& input, const std::vector<int64_t>& normalized_shape,
+    const std::optional<Tensor>& weight, const std::optional<Tensor>& bias, double eps) {
+    if (!input.device().is_privateuse1()) return std::nullopt;
+    const int index = index_of(input.device());
+    if (!native_float(input.dtype(), index) || input.numel() == 0) return std::nullopt;
+    if (!normalized_shape_ok(input, normalized_shape)) return std::nullopt;
+    if (!affine_ok(weight, normalized_shape, index, input.dtype()) ||
+        !affine_ok(bias, normalized_shape, index, input.dtype())) {
+        return std::nullopt;
+    }
+
+    impl::ExcludeDispatchKeyGuard no_autograd(DispatchKeySet::autograd_keys());
+    const int64_t axis = input.dim() - static_cast<int64_t>(normalized_shape.size());
+    const auto axes = range(axis, input.dim());
+
+    const Tensor x = contiguous_on_device(input);
+    const Tensor xf = contiguous_on_device(to_dtype(x, DType::Float32));
+    const Tensor mean = xf.mean(axes, true);
+    const Tensor centered = xf.sub(mean);
+    const Tensor var = centered.square().mean(axes, true);
+    const Tensor rstd = var.add(Scalar(eps)).rsqrt();
+    const Tensor xhat = centered.mul(rstd);
+    const Tensor w = affine_f32(weight, normalized_shape, index, 1.0);
+    const Tensor b = affine_f32(bias, normalized_shape, index, 0.0);
+    const Tensor out = contiguous_on_device(to_dtype(xhat.mul(w).add(b), input.dtype()));
+    return std::make_tuple(out, contiguous_on_device(mean), contiguous_on_device(rstd));
+}
+
+std::optional<std::tuple<Tensor, Tensor, Tensor>> layer_norm_backward(
+    const Tensor& grad_output, const Tensor& input, const std::vector<int64_t>& normalized_shape,
+    const Tensor* saved_mean, const Tensor* saved_rstd, const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias, double eps, const std::vector<bool>* mask,
+    bool have_saved) {
+    if (!input.device().is_privateuse1() || !grad_output.device().is_privateuse1()) {
+        return std::nullopt;
+    }
+    const int index = index_of(input.device());
+    if (!native_float(input.dtype(), index) || input.numel() == 0) return std::nullopt;
+    if (!normalized_shape_ok(input, normalized_shape)) return std::nullopt;
+    if (grad_output.sizes().vec() != input.sizes().vec()) return std::nullopt;
+    if (!affine_ok(weight, normalized_shape, index, input.dtype()) ||
+        !affine_ok(bias, normalized_shape, index, input.dtype())) {
+        return std::nullopt;
+    }
+
+    const int64_t axis = input.dim() - static_cast<int64_t>(normalized_shape.size());
+    int64_t inner = 1;
+    for (int64_t s : normalized_shape) inner *= s;
+    const int64_t outer = inner == 0 ? 0 : input.numel() / inner;
+
+    Tensor mean, rstd;
+    if (have_saved) {
+        if (saved_mean == nullptr || saved_rstd == nullptr || !saved_mean->defined() ||
+            !saved_rstd->defined() || saved_mean->numel() != outer ||
+            saved_rstd->numel() != outer) {
+            return std::nullopt;
+        }
+        const auto shape = stats_shape(input, normalized_shape);
+        mean = contiguous_on_device(to_dtype(contiguous_on_device(*saved_mean), DType::Float32))
+                   .reshape(shape);
+        rstd = contiguous_on_device(to_dtype(contiguous_on_device(*saved_rstd), DType::Float32))
+                   .reshape(shape);
+    }
+
+    impl::ExcludeDispatchKeyGuard no_autograd(DispatchKeySet::autograd_keys());
+    const Tensor x = contiguous_on_device(input);
+    const Tensor xf = contiguous_on_device(to_dtype(x, DType::Float32));
+    const Tensor dy =
+        contiguous_on_device(to_dtype(contiguous_on_device(grad_output), DType::Float32));
+    const auto axes = range(axis, input.dim());
+    if (!have_saved) {
+        mean = xf.mean(axes, true);
+        const Tensor var = xf.sub(mean).square().mean(axes, true);
+        rstd = var.add(Scalar(eps)).rsqrt();
+    }
+    const Tensor xhat = xf.sub(mean).mul(rstd);
+    const Tensor w = affine_f32(weight, normalized_shape, index, 1.0);
+    const Tensor dy_eff = dy.mul(w);
+    const Tensor s_dy = dy_eff.sum(axes, true);
+    const Tensor s_dy_xhat = dy_eff.mul(xhat).sum(axes, true);
+    const double count = static_cast<double>(inner);
+    const Tensor dxf = dy_eff.mul(Scalar(count))
+                           .sub(s_dy)
+                           .sub(xhat.mul(s_dy_xhat))
+                           .mul(rstd)
+                           .mul(Scalar(1.0 / count));
+
+    const bool has_weight = weight.has_value() && weight->defined();
+    const bool has_bias = bias.has_value() && bias->defined();
+    bool want_input = true, want_weight = has_weight, want_bias = has_bias;
+    if (mask != nullptr && !mask->empty()) {
+        want_input = (*mask)[0];
+        want_weight = has_weight && mask->size() > 1 && (*mask)[1];
+        want_bias = mask->size() > 2 && (*mask)[2];
+    }
+
+    Tensor grad_input, grad_weight, grad_bias;
+    if (want_input) grad_input = contiguous_on_device(to_dtype(dxf, grad_output.dtype()));
+    if (want_weight) {
+        const auto leading = range(0, axis);
+        const Tensor prod = dy.mul(xhat);
+        Tensor gw = leading.empty() ? prod : prod.sum(leading, false);
+        grad_weight = contiguous_on_device(to_dtype(gw.reshape(normalized_shape), weight->dtype()));
+    }
+    if (want_bias) {
+        const auto leading = range(0, axis);
+        Tensor gb = leading.empty() ? dy : dy.sum(leading, false);
+        const DType dt = has_bias ? bias->dtype() : input.dtype();
+        grad_bias = contiguous_on_device(to_dtype(gb.reshape(normalized_shape), dt));
+    }
+    return std::make_tuple(grad_input, grad_weight, grad_bias);
+}
+
+Tensor layer_norm_kernel(const Tensor& input, const std::vector<int64_t>& normalized_shape,
+                         const std::optional<Tensor>& weight, const std::optional<Tensor>& bias,
+                         double eps) {
+    if (auto r = layer_norm_forward(input, normalized_shape, weight, bias, eps)) {
+        return std::get<0>(*r);
+    }
+    return cpu_fallback::Kernel<"layer_norm", sig::layer_norm>::call(input, normalized_shape,
+                                                                     weight, bias, eps);
+}
+
+std::tuple<Tensor, Tensor, Tensor> native_layer_norm_kernel(
+    const Tensor& input, const std::vector<int64_t>& normalized_shape,
+    const std::optional<Tensor>& weight, const std::optional<Tensor>& bias, double eps) {
+    if (auto r = layer_norm_forward(input, normalized_shape, weight, bias, eps)) return *r;
+    return cpu_fallback::Kernel<"native_layer_norm", sig::native_layer_norm>::call(
+        input, normalized_shape, weight, bias, eps);
+}
+
+std::tuple<Tensor, Tensor, Tensor> native_layer_norm_backward_kernel(
+    const Tensor& grad_out, const Tensor& input, const std::vector<int64_t>& normalized_shape,
+    const Tensor& mean, const Tensor& rstd, const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias, const std::vector<bool>& output_mask) {
+    if (auto r = layer_norm_backward(grad_out, input, normalized_shape, &mean, &rstd, weight,
+                                     bias, 0.0, &output_mask, true)) {
+        return *r;
+    }
+    return cpu_fallback::Kernel<"native_layer_norm_backward",
+                                sig::native_layer_norm_backward>::call(
+        grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask);
+}
+
+std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_kernel(
+    const Tensor& grad_out, const Tensor& input, const std::vector<int64_t>& normalized_shape,
+    const std::optional<Tensor>& weight, const std::optional<Tensor>& bias, double eps) {
+    if (auto r = layer_norm_backward(grad_out, input, normalized_shape, nullptr, nullptr, weight,
+                                     bias, eps, nullptr, false)) {
+        return *r;
+    }
+    return cpu_fallback::Kernel<"layer_norm_backward", sig::layer_norm_backward>::call(
+        grad_out, input, normalized_shape, weight, bias, eps);
+}
+
+// ============================================================== group norm
+
+struct GroupDims {
+    int64_t N;
+    int64_t C;
+    int64_t spatial;
+    int64_t cpg;
+    int64_t inner;
+};
+
+// The dimensions a group norm runs with, or false when the input cannot be
+// normalized this way.
+bool group_dims_ok(const Tensor& input, int64_t groups, GroupDims* d) {
+    if (input.dim() < 2 || groups <= 0) return false;
+    const int64_t N = input.size(0);
+    const int64_t C = input.size(1);
+    if (N <= 0 || C <= 0 || C % groups != 0) return false;
+    const int64_t spatial = input.numel() / (N * C);
+    if (spatial <= 0) return false;
+    d->N = N;
+    d->C = C;
+    d->spatial = spatial;
+    d->cpg = C / groups;
+    d->inner = d->cpg * spatial;
+    return true;
+}
+
+// Tiling a per-channel parameter to one entry per row of a (batch*channel) axis.
+Tensor repeat_channels(const Tensor& t, int64_t b, DType dt) {
+    const int64_t c = t.numel();
+    Tensor x = contiguous_on_device(to_dtype(contiguous_on_device(t), dt)).reshape({1, c, 1});
+    if (b == 1) return contiguous_on_device(x.reshape({c}));
+    return contiguous_on_device(x.expand({b, c, 1}).reshape({b * c}));
+}
+
+std::optional<std::tuple<Tensor, Tensor, Tensor>> group_norm_forward(
+    const Tensor& input, int64_t groups, const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias, double eps, bool want_stats) {
+    if (!input.device().is_privateuse1()) return std::nullopt;
+    const int index = index_of(input.device());
+    if (!native_float(input.dtype(), index)) return std::nullopt;
+    GroupDims d;
+    if (!group_dims_ok(input, groups, &d)) return std::nullopt;
+    if (!param_ok(weight, d.C, index, input.dtype()) ||
+        !param_ok(bias, d.C, index, input.dtype())) {
+        return std::nullopt;
+    }
+
+    impl::ExcludeDispatchKeyGuard no_autograd(DispatchKeySet::autograd_keys());
+    const Tensor x = contiguous_on_device(input);
+    const Tensor xf = contiguous_on_device(to_dtype(x, DType::Float32));
+    // Each group is one row of a (N*G, C/G * spatial) operand, so the row
+    // normalization already computes the group's moments.
+    const Tensor rows = xf.reshape({d.N, groups, d.inner});
+    auto normalized = layer_norm_forward(rows, {d.inner}, std::nullopt, std::nullopt, eps);
+    if (!normalized) return std::nullopt;
+
+    const Tensor centered = std::get<0>(*normalized).reshape(input.sizes().vec());
+    const auto axis = channel_shape(input.dim(), d.C);
+    const Tensor w = param_f32(weight, d.C, index, 1.0).reshape(axis);
+    const Tensor b = param_f32(bias, d.C, index, 0.0).reshape(axis);
+    const Tensor out =
+        contiguous_on_device(to_dtype(centered.mul(w).add(b), input.dtype()));
+    if (!want_stats) return std::make_tuple(out, Tensor(), Tensor());
+    const Tensor mean = contiguous_on_device(std::get<1>(*normalized).reshape({d.N, groups}));
+    const Tensor rstd = contiguous_on_device(std::get<2>(*normalized).reshape({d.N, groups}));
+    return std::make_tuple(out, mean, rstd);
+}
+
+std::optional<std::tuple<Tensor, Tensor, Tensor>> group_norm_backward(
+    const Tensor& grad_output, const Tensor& input, int64_t groups,
+    const std::optional<Tensor>& weight, const std::optional<Tensor>& bias, double eps,
+    const std::vector<bool>* mask, const Tensor* saved_mean, const Tensor* saved_rstd) {
+    if (!input.device().is_privateuse1() || !grad_output.device().is_privateuse1()) {
+        return std::nullopt;
+    }
+    const int index = index_of(input.device());
+    if (!native_float(input.dtype(), index) || !native_float(grad_output.dtype(), index)) {
+        return std::nullopt;
+    }
+    GroupDims d;
+    if (!group_dims_ok(input, groups, &d)) return std::nullopt;
+    if (grad_output.sizes().vec() != input.sizes().vec()) return std::nullopt;
+    if (!param_ok(weight, d.C, index, input.dtype()) ||
+        !param_ok(bias, d.C, index, input.dtype())) {
+        return std::nullopt;
+    }
+
+    impl::ExcludeDispatchKeyGuard no_autograd(DispatchKeySet::autograd_keys());
+    const Tensor x = contiguous_on_device(input);
+    const Tensor xf = contiguous_on_device(to_dtype(x, DType::Float32));
+    const Tensor dy =
+        contiguous_on_device(to_dtype(contiguous_on_device(grad_output), DType::Float32));
+    const Tensor xr = xf.reshape({d.N, groups, d.inner});
+    const Tensor dyr = dy.reshape({d.N, groups, d.inner});
+
+    Tensor mean, rstd;
+    if (saved_mean != nullptr && saved_rstd != nullptr && saved_mean->defined() &&
+        saved_rstd->defined()) {
+        if (saved_mean->numel() != d.N * groups || saved_rstd->numel() != d.N * groups) {
+            return std::nullopt;
+        }
+        mean = contiguous_on_device(to_dtype(contiguous_on_device(*saved_mean), DType::Float32))
+                   .reshape({d.N, groups, 1});
+        rstd = contiguous_on_device(to_dtype(contiguous_on_device(*saved_rstd), DType::Float32))
+                   .reshape({d.N, groups, 1});
+    } else {
+        mean = xr.mean({2}, true);
+        const Tensor var = xr.sub(mean).square().mean({2}, true);
+        rstd = var.add(Scalar(eps)).rsqrt();
+    }
+
+    const auto channel3 = channel_shape(3, d.C);
+    const Tensor w = param_f32(weight, d.C, index, 1.0).reshape(channel3);
+    const Tensor xhat = xr.sub(mean).mul(rstd);
+    const Tensor dyc = dyr.reshape({d.N, d.C, d.spatial});
+    const Tensor dy_eff = dyc.mul(w).reshape({d.N, groups, d.inner});
+    const Tensor s = dy_eff.sum({2}, true);
+    const Tensor s_xhat = dy_eff.mul(xhat).sum({2}, true);
+    const Tensor dxr = dy_eff.mul(Scalar(static_cast<double>(d.inner)))
+                           .sub(s)
+                           .sub(xhat.mul(s_xhat))
+                           .mul(rstd)
+                           .mul(Scalar(1.0 / static_cast<double>(d.inner)));
+    const Tensor dx = dxr.reshape(input.sizes().vec());
+
+    const Tensor xhatc = xhat.reshape({d.N, d.C, d.spatial});
+    const Tensor dw = dyc.mul(xhatc).sum({0, 2}, true).reshape({d.C});
+    const Tensor db = dyc.sum({0, 2}, true).reshape({d.C});
+
+    const bool has_weight = weight.has_value() && weight->defined();
+    const bool has_bias = bias.has_value() && bias->defined();
+    bool want_input = true, want_weight = has_weight, want_bias = has_bias;
+    if (mask != nullptr && !mask->empty()) {
+        want_input = (*mask)[0];
+        want_weight = has_weight && mask->size() > 1 && (*mask)[1];
+        want_bias = mask->size() > 2 ? (*mask)[2] : false;
+    }
+
+    Tensor grad_input, grad_weight, grad_bias;
+    if (want_input) grad_input = contiguous_on_device(to_dtype(dx, grad_output.dtype()));
+    if (want_weight) {
+        grad_weight = contiguous_on_device(to_dtype(dw, weight->dtype()));
+    }
+    if (want_bias) {
+        const DType dt = has_bias ? bias->dtype() : input.dtype();
+        grad_bias = contiguous_on_device(to_dtype(db, dt));
+    }
+    return std::make_tuple(grad_input, grad_weight, grad_bias);
+}
+
+Tensor group_norm_kernel(const Tensor& input, int64_t num_groups,
+                         const std::optional<Tensor>& weight, const std::optional<Tensor>& bias,
+                         double eps) {
+    if (auto r = group_norm_forward(input, num_groups, weight, bias, eps, false)) {
+        return std::get<0>(*r);
+    }
+    return cpu_fallback::Kernel<"group_norm", sig::group_norm>::call(input, num_groups, weight,
+                                                                    bias, eps);
+}
+
+std::tuple<Tensor, Tensor, Tensor> native_group_norm_kernel(
+    const Tensor& input, const std::optional<Tensor>& weight, const std::optional<Tensor>& bias,
+    int64_t N, int64_t C, int64_t HxW, int64_t group, double eps) {
+    GroupDims d;
+    if (N == input.size(0) && C == input.size(1) && HxW > 0 && group_dims_ok(input, group, &d)) {
+        if (auto r = group_norm_forward(input, group, weight, bias, eps, true)) return *r;
+    }
+    return cpu_fallback::Kernel<"native_group_norm", sig::native_group_norm>::call(
+        input, weight, bias, N, C, HxW, group, eps);
+}
+
+std::tuple<Tensor, Tensor, Tensor> native_group_norm_backward_kernel(
+    const Tensor& grad_out, const Tensor& input, const Tensor& mean, const Tensor& rstd,
+    const std::optional<Tensor>& weight, int64_t N, int64_t C, int64_t HxW, int64_t group,
+    const std::vector<bool>& output_mask) {
+    GroupDims d;
+    if (N == input.size(0) && C == input.size(1) && HxW > 0 && group_dims_ok(input, group, &d)) {
+        if (auto r = group_norm_backward(grad_out, input, group, weight, std::nullopt, 0.0,
+                                         &output_mask, &mean, &rstd)) {
+            return *r;
+        }
+    }
+    return cpu_fallback::Kernel<"native_group_norm_backward",
+                                sig::native_group_norm_backward>::call(
+        grad_out, input, mean, rstd, weight, N, C, HxW, group, output_mask);
+}
+
+std::tuple<Tensor, Tensor, Tensor> group_norm_backward_kernel(
+    const Tensor& grad_out, const Tensor& input, int64_t num_groups,
+    const std::optional<Tensor>& weight, const std::optional<Tensor>& bias, double eps) {
+    if (auto r = group_norm_backward(grad_out, input, num_groups, weight, bias, eps, nullptr,
+                                     nullptr, nullptr)) {
+        return *r;
+    }
+    return cpu_fallback::Kernel<"group_norm_backward", sig::group_norm_backward>::call(
+        grad_out, input, num_groups, weight, bias, eps);
+}
+
+// ============================================================== instance norm
+
+Tensor instance_norm_kernel(const Tensor& input, const std::optional<Tensor>& weight,
+                            const std::optional<Tensor>& bias,
+                            const std::optional<Tensor>& running_mean,
+                            const std::optional<Tensor>& running_var, bool use_input_stats,
+                            double momentum, double eps) {
+    if (!input.device().is_privateuse1()) {
+        return cpu_fallback::Kernel<"instance_norm", sig::instance_norm>::call(
+            input, weight, bias, running_mean, running_var, use_input_stats, momentum, eps);
+    }
+    const int index = index_of(input.device());
+    const int64_t b = input.dim() >= 3 ? input.size(0) : 0;
+    const int64_t c = input.dim() >= 3 ? input.size(1) : 0;
+    const bool has_rm = running_mean.has_value() && running_mean->defined();
+    const bool has_rv = running_var.has_value() && running_var->defined();
+    if (b <= 0 || c <= 0 || !native_float(input.dtype(), index) || has_rm != has_rv ||
+        (!use_input_stats && !(has_rm && has_rv)) ||
+        !param_ok(weight, c, index, input.dtype()) ||
+        !param_ok(bias, c, index, input.dtype())) {
+        return cpu_fallback::Kernel<"instance_norm", sig::instance_norm>::call(
+            input, weight, bias, running_mean, running_var, use_input_stats, momentum, eps);
+    }
+
+    const Tensor x = contiguous_on_device(input);
+    const Tensor reshaped = x.reshape({1, b * c, x.numel() / (b * c)});
+    std::optional<Tensor> weight_r, bias_r, rm_r, rv_r;
+    if (weight.has_value() && weight->defined()) weight_r = repeat_channels(*weight, b, DType::Float32);
+    if (bias.has_value() && bias->defined()) bias_r = repeat_channels(*bias, b, DType::Float32);
+    if (has_rm) rm_r = repeat_channels(*running_mean, b, DType::Float32);
+    if (has_rv) rv_r = repeat_channels(*running_var, b, DType::Float32);
+
+    auto out = batch_norm_forward(reshaped, weight_r, bias_r, rm_r, rv_r, use_input_stats,
+                                  momentum, eps);
+    if (!out) {
+        return cpu_fallback::Kernel<"instance_norm", sig::instance_norm>::call(
+            input, weight, bias, running_mean, running_var, use_input_stats, momentum, eps);
+    }
+
+    // The per-sample updates are averaged back into the running statistics.
+    if (use_input_stats && has_rm) {
+        const Tensor fold = rm_r->reshape({b, c}).mean({0}, true).reshape({c});
+        write_param(*running_mean, contiguous_on_device(to_dtype(fold, running_mean->dtype())));
+    }
+    if (use_input_stats && has_rv) {
+        const Tensor fold = rv_r->reshape({b, c}).mean({0}, true).reshape({c});
+        write_param(*running_var, contiguous_on_device(to_dtype(fold, running_var->dtype())));
+    }
+    return contiguous_on_device(std::get<0>(*out).reshape(input.sizes().vec()));
+}
+
+std::tuple<Tensor, Tensor, Tensor> instance_norm_backward_kernel(
+    const Tensor& grad_out, const Tensor& input, const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias, const std::optional<Tensor>& running_mean,
+    const std::optional<Tensor>& running_var, bool use_input_stats, double eps) {
+    if (!input.device().is_privateuse1() || !grad_out.device().is_privateuse1()) {
+        return cpu_fallback::Kernel<"instance_norm_backward", sig::instance_norm_backward>::call(
+            grad_out, input, weight, bias, running_mean, running_var, use_input_stats, eps);
+    }
+    const int index = index_of(input.device());
+    const int64_t c = input.dim() >= 3 ? input.size(1) : 0;
+    if (c <= 0 || !native_float(input.dtype(), index) ||
+        !native_float(grad_out.dtype(), index) ||
+        !param_ok(weight, c, index, input.dtype()) ||
+        !param_ok(bias, c, index, input.dtype())) {
+        return cpu_fallback::Kernel<"instance_norm_backward", sig::instance_norm_backward>::call(
+            grad_out, input, weight, bias, running_mean, running_var, use_input_stats, eps);
+    }
+    if (use_input_stats) {
+        if (auto r = group_norm_backward(grad_out, input, c, weight, bias, eps, nullptr,
+                                         nullptr, nullptr)) {
+            return *r;
+        }
+    } else if (auto r = batch_norm_backward(grad_out, input, weight, running_mean, running_var,
+                                            std::nullopt, std::nullopt, false, eps, nullptr)) {
+        return *r;
+    }
+    return cpu_fallback::Kernel<"instance_norm_backward", sig::instance_norm_backward>::call(
+        grad_out, input, weight, bias, running_mean, running_var, use_input_stats, eps);
+}
+
 // ================================================================= kernels
 
 std::tuple<Tensor, Tensor, Tensor> native_batch_norm_kernel(
@@ -340,6 +820,21 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSANormKernels) {
     m.impl("native_batch_norm", static_cast<sig::native_batch_norm*>(&native_batch_norm_kernel));
     m.impl("native_batch_norm_backward",
            static_cast<sig::native_batch_norm_backward*>(&native_batch_norm_backward_kernel));
+    m.impl("layer_norm", static_cast<sig::layer_norm*>(&layer_norm_kernel));
+    m.impl("native_layer_norm", static_cast<sig::native_layer_norm*>(&native_layer_norm_kernel));
+    m.impl("layer_norm_backward",
+           static_cast<sig::layer_norm_backward*>(&layer_norm_backward_kernel));
+    m.impl("native_layer_norm_backward",
+           static_cast<sig::native_layer_norm_backward*>(&native_layer_norm_backward_kernel));
+    m.impl("group_norm", static_cast<sig::group_norm*>(&group_norm_kernel));
+    m.impl("native_group_norm", static_cast<sig::native_group_norm*>(&native_group_norm_kernel));
+    m.impl("group_norm_backward",
+           static_cast<sig::group_norm_backward*>(&group_norm_backward_kernel));
+    m.impl("native_group_norm_backward",
+           static_cast<sig::native_group_norm_backward*>(&native_group_norm_backward_kernel));
+    m.impl("instance_norm", static_cast<sig::instance_norm*>(&instance_norm_kernel));
+    m.impl("instance_norm_backward",
+           static_cast<sig::instance_norm_backward*>(&instance_norm_backward_kernel));
 }
 
 } // namespace musa

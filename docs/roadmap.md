@@ -19,6 +19,9 @@ need, then widens native coverage. This file tracks that order.
   including groups, stride, padding, dilation and output padding.
 - Pooling: sliding-window maximum and average, the adaptive forms, their
   gradients, and the maximum's winning positions.
+- Normalization: `batch_norm` with running-statistic updates and
+  `save_mean`/`save_invstd`, `layer_norm`, `group_norm` and `instance_norm`,
+  and their gradients, composed from device elementwise and reduction kernels.
 - Host fallback registration for every remaining operator.
 - Profiler integration: per-operation device time from stream events, and
   kernel/copy/fill tracing through MUPTI, each kernel joined to the operation
@@ -26,9 +29,10 @@ need, then widens native coverage. This file tracks that order.
 
 ## Next
 
-1. **Normalization and activations.** `native_batch_norm`, `batch_norm`,
-   `layer_norm`, `group_norm` on muDNN where the kernel exists, otherwise
-   composed from native elementwise and reduction kernels.
+1. **Dedicated normalization and activation kernels.** Fold the composed
+   normalization chains into fused device kernels where the launch overhead
+   dominates, and widen activation coverage (`hardswish`, `leaky_relu`,
+   `elu`, `selu`, `mish`, `softplus`) beyond the elementwise forms.
 2. **muBLASLt for large products.** Heuristic algorithm selection for FP32,
    TF32 and BF16, replacing the fixed muBLAS GEMM for the shapes where the
    fixed algorithm loses.
