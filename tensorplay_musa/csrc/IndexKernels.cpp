@@ -1,6 +1,7 @@
-// Index selection: index_select replaces one axis with a list of indices, and
-// gather reads one entry per output position along a chosen axis.  Both read
-// the source in place; only the output is materialized.
+// Index selection and masked selection: index_select replaces one axis with a
+// list of indices, gather reads one entry per output position along a chosen
+// axis, and the masked pair compacts the selected entries or scatters them
+// back.  All read the source in place; only the output is materialized.
 
 #include <optional>
 #include <vector>
@@ -103,11 +104,118 @@ Tensor gather_kernel(const Tensor& self, int64_t dim, const Tensor& index) {
     return out;
 }
 
+bool mask_dtype_ok(DType dtype) {
+    return dtype == DType::Bool || dtype == DType::UInt8;
+}
+
+std::optional<std::vector<int64_t>> checked_broadcast(const std::vector<int64_t>& a,
+                                                      const std::vector<int64_t>& b) {
+    try {
+        return broadcast_shape(a, b);
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+struct MaskScan {
+    Tensor counts;
+    Tensor offsets;
+    Tensor total;
+    int64_t value = 0;
+};
+
+MaskScan scan_mask(const Tensor& mask, const Geo& g, int index) {
+    const int64_t blocks = (g.n + 255) / 256;
+    MaskScan scan;
+    scan.counts = empty_on({blocks}, DType::Int64, index);
+    scan.offsets = empty_on({blocks}, DType::Int64, index);
+    scan.total = empty_on({1}, DType::Int64, index);
+    {
+        DeviceGuard guard(index);
+        check_launch(tp_musa_masked_count(mask.data_ptr(), g, scan.counts.data_ptr(),
+                                          scan.offsets.data_ptr(), scan.total.data_ptr(),
+                                          stream(index)),
+                     "masked_select count");
+    }
+    copy_to_host(&scan.value, scan.total.data_ptr(), sizeof(int64_t), index);
+    return scan;
+}
+
+Tensor masked_select_kernel(const Tensor& self, const Tensor& mask) {
+    if (!index_device_ok(self) || !index_device_ok(mask) ||
+        index_of(self.device()) != index_of(mask.device()) || !mask_dtype_ok(mask.dtype())) {
+        return cpu_fallback::Kernel<"masked_select", sig::masked_select>::call(self, mask);
+    }
+    const auto code = dtype_code(self.dtype());
+    const auto shape = checked_broadcast(self.sizes().vec(), mask.sizes().vec());
+    if (!code || !shape) {
+        return cpu_fallback::Kernel<"masked_select", sig::masked_select>::call(self, mask);
+    }
+
+    const int index = index_of(self.device());
+    const Geo g = make_broadcast_geo(self, mask, *shape);
+    if (g.n == 0) return empty_on({0}, self.dtype(), index);
+
+    const MaskScan scan = scan_mask(mask, g, index);
+    Tensor result = empty_on({scan.value}, self.dtype(), index);
+    if (scan.value == 0) return result;
+
+    {
+        DeviceGuard guard(index);
+        check_launch(tp_musa_masked_select(result.data_ptr(), self.data_ptr(), mask.data_ptr(),
+                                           *code, g, scan.offsets.data_ptr(), stream(index)),
+                     "masked_select");
+    }
+    return result;
+}
+
+Tensor masked_scatter_kernel(const Tensor& self, const Tensor& mask, const Tensor& source) {
+    if (!index_device_ok(self) || !index_device_ok(mask) || !index_device_ok(source) ||
+        index_of(self.device()) != index_of(mask.device()) ||
+        index_of(self.device()) != index_of(source.device()) ||
+        !mask_dtype_ok(mask.dtype()) || source.dtype() != self.dtype()) {
+        return cpu_fallback::Kernel<"masked_scatter", sig::masked_scatter>::call(self, mask,
+                                                                                 source);
+    }
+    const auto code = dtype_code(self.dtype());
+    const auto shape = checked_broadcast(self.sizes().vec(), mask.sizes().vec());
+    if (!code || !shape || *shape != self.sizes().vec()) {
+        return cpu_fallback::Kernel<"masked_scatter", sig::masked_scatter>::call(self, mask,
+                                                                                 source);
+    }
+
+    const int index = index_of(self.device());
+    const Geo g = make_broadcast_geo(self, mask, *shape);
+    if (g.n == 0) return empty_on(self.sizes().vec(), self.dtype(), index);
+
+    const MaskScan scan = scan_mask(mask, g, index);
+    TP_CHECK(scan.value <= source.numel(),
+             "masked_scatter: source has fewer elements than the mask selects");
+
+    const Tensor dense = contiguous_on_device(self);
+    const Tensor packed = contiguous_on_device(source);
+    Tensor result = empty_on(self.sizes().vec(), self.dtype(), index);
+    copy_on_device(result.data_ptr(), dense.data_ptr(),
+                   static_cast<size_t>(result.numel()) * elementSize(self.dtype()), index);
+    if (scan.value == 0) return result;
+
+    {
+        DeviceGuard guard(index);
+        check_launch(tp_musa_masked_scatter(result.data_ptr(), packed.data_ptr(),
+                                            mask.data_ptr(), *code, g, scan.offsets.data_ptr(),
+                                            stream(index)),
+                     "masked_scatter");
+    }
+    return result;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSAIndexKernels) {
     m.impl("index_select", static_cast<sig::index_select*>(&index_select_kernel));
     m.impl("gather", static_cast<sig::gather*>(&gather_kernel));
+    m.impl("masked_select", static_cast<sig::masked_select*>(&masked_select_kernel));
+    m.impl("masked_scatter", static_cast<sig::masked_scatter*>(&masked_scatter_kernel));
 }
 
 } // namespace musa

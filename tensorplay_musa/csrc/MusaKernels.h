@@ -95,6 +95,11 @@ Geo make_cond_geo(const Tensor& cond, const Tensor& a, const Tensor& b, const Te
 // Geometry for a unary launch.
 Geo make_geo(const Tensor& a, const Tensor& out);
 
+// Broadcast geometry for a two-operand launch on a given result shape: the
+// values go in ``a_stride`` and the mask/condition in ``d_stride``.
+Geo make_broadcast_geo(const Tensor& values, const Tensor& mask,
+                       const std::vector<int64_t>& shape);
+
 // Check the status a kernel launcher returned.
 void check_launch(int status, const char* name);
 
@@ -120,6 +125,12 @@ int tp_musa_index_select(void* dst, const void* src, const void* index, int dtyp
                          int idx_dtype, int dim, Geo g, musaStream_t s);
 int tp_musa_gather(void* dst, const void* src, const void* index, int dtype, int idx_dtype,
                    int dim, Geo g, musaStream_t s);
+int tp_musa_masked_count(const void* mask, Geo g, void* counts, void* offsets, void* total,
+                         musaStream_t s);
+int tp_musa_masked_select(void* dst, const void* src, const void* mask, int dtype, Geo g,
+                          const void* offsets, musaStream_t s);
+int tp_musa_masked_scatter(void* dst, const void* src, const void* mask, int dtype, Geo g,
+                           const void* offsets, musaStream_t s);
 int tp_musa_reduce_all(const void* src, void* dst, void* workspace, int dtype, int acc,
                        int64_t n, int op, musaStream_t s);
 int tp_musa_reduce_dim(const void* src, void* dst, int dtype, int acc, int64_t outer,

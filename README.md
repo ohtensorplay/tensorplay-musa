@@ -39,8 +39,9 @@ print(y.item())
 | Pooling | `max_pool1d/2d/3d`, `avg_pool1d/2d/3d`, adaptive forms, gradients | device window kernels |
 | Normalization | `batch_norm`, `layer_norm`, `group_norm`, `instance_norm`, their gradients, running statistics | composed from device elementwise and reduction kernels |
 | Comparisons | `eq`, `ne`, `lt`, `le`, `gt`, `ge` tensor and scalar forms, `logical_and/or/xor/not` | device comparison kernels with broadcasting |
+| Indexing | `index_select`, `gather`, `masked_select`, `masked_scatter`, `where` | device kernels with broadcasting and deterministic block scans |
 
-Everything else — indexing, selection, their
+Everything else — advanced scatters, their
 backwards, and so on — is served by TensorPlay's generic host fallback: inputs
 move to the host, the CPU kernel runs, and the result moves back. That is
 correct but slow; the plan is to replace the fallback piecewise with muDNN and

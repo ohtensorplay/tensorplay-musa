@@ -368,6 +368,89 @@ def test_embedding_forward_backward():
     close(got.weight.grad, ref.weight.grad, scale=10.0)
 
 
+@pytest.mark.parametrize("dtype", DTYPES + [tp.int64, tp.int32, tp.bool])
+def test_masked_select(dtype):
+    if dtype == tp.int64:
+        a = tp.arange(24, dtype=tp.int64).reshape(2, 3, 4) - 5
+    elif dtype == tp.int32:
+        a = tp.arange(24, dtype=tp.int32).reshape(2, 3, 4) - 5
+    elif dtype == tp.bool:
+        a = tp.arange(24).reshape(2, 3, 4) % 3 == 0
+    else:
+        a = rand(2, 3, 4, dtype=dtype)
+    mask = ~a if dtype == tp.bool else a.to(tp.float32) > 0
+    got = tp.masked_select(a.to("musa"), mask.to("musa"))
+    want = tp.masked_select(a, mask)
+    assert got.dtype == a.dtype
+    assert tuple(got.shape) == tuple(want.shape)
+    assert tp.equal(got.cpu(), want)
+
+
+def test_masked_select_broadcast_and_layouts():
+    a = rand(4, 6).t()
+    mask = tp.tensor([True, False, True, True, False, True]).reshape(6, 1)
+    assert tp.equal(tp.masked_select(a.to("musa"), mask.to("musa")).cpu(),
+                    tp.masked_select(a, mask))
+    byte_mask = (rand(5, 3) > 0).to(tp.uint8)
+    b = rand(5, 3)
+    assert tp.equal(tp.masked_select(b.to("musa"), byte_mask.to("musa")).cpu(),
+                    tp.masked_select(b, byte_mask))
+
+
+def test_masked_select_empty_and_scalar():
+    a = rand(3, 2)
+    empty = tp.zeros(3, 2, dtype=tp.bool)
+    got = tp.masked_select(a.to("musa"), empty.to("musa"))
+    assert tuple(got.shape) == (0,)
+    assert tuple(tp.masked_select(a, empty).shape) == (0,)
+    scalar = tp.tensor(2.5)
+    assert tp.equal(tp.masked_select(scalar.to("musa"), tp.tensor(True).to("musa")).cpu(),
+                    tp.masked_select(scalar, tp.tensor(True)))
+
+
+def test_masked_select_multiple_blocks():
+    a = rand(5000)
+    mask = (tp.arange(5000) % 7) < 3
+    assert tp.equal(tp.masked_select(a.to("musa"), mask.to("musa")).cpu(),
+                    tp.masked_select(a, mask))
+
+
+@pytest.mark.parametrize("dtype", DTYPES + [tp.int64])
+def test_masked_scatter(dtype):
+    if dtype == tp.int64:
+        base = tp.arange(12, dtype=tp.int64).reshape(3, 4)
+        source = tp.tensor([100, 200, 300, 400, 500, 600], dtype=tp.int64)
+    else:
+        base = rand(3, 4, dtype=dtype)
+        source = rand(6, dtype=dtype)
+    mask = tp.tensor([[True, False, True, False], [False, True, False, True],
+                      [True, False, True, False]])
+    got = tp.masked_scatter(base.to("musa"), mask.to("musa"), source.to("musa"))
+    want = tp.masked_scatter(base, mask, source)
+    assert got.dtype == base.dtype
+    assert tp.equal(got.cpu(), want)
+
+    broadcast = tp.tensor([True, False, True, False])
+    assert tp.equal(
+        tp.masked_scatter(base.to("musa"), broadcast.to("musa"), source.to("musa")).cpu(),
+        tp.masked_scatter(base, broadcast, source))
+
+
+def test_masked_select_gradient():
+    x = rand(3, 4).requires_grad_()
+    weight = rand(3, 4)
+    mask = rand(3, 4) > 0
+    selected = tp.masked_select(x, mask)
+    (selected * weight[mask]).sum().backward()
+
+    mx = x.detach().to("musa").requires_grad_()
+    mweight = weight.to("musa")
+    mmask = mask.to("musa")
+    mselected = tp.masked_select(mx, mmask)
+    (mselected * mweight[mmask]).sum().backward()
+    close(mx.grad, x.grad, scale=10.0)
+
+
 # -- autograd and end to end -------------------------------------------------
 
 @pytest.mark.parametrize("dtype", DTYPES)

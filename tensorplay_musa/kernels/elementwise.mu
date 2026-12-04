@@ -447,6 +447,170 @@ extern "C" int tp_musa_gather(void* dst, const void* src, const void* index, int
     }
     return static_cast<int>(musaGetLastError());
 }
+// ============================================================ masked selection
+
+// Inclusive Hillis-Steele scan over the block: every thread ends up with the
+// number of selected entries at or before it.  ``sh`` must hold blockDim
+// entries and is left holding those inclusive counts.
+__device__ __forceinline__ int64_t block_inclusive_scan(int64_t hit, int64_t* sh) {
+    const int tid = threadIdx.x;
+    sh[tid] = hit;
+    __syncthreads();
+    for (int off = 1; off < static_cast<int>(blockDim.x); off <<= 1) {
+        const int64_t v = tid >= off ? sh[tid - off] : 0;
+        __syncthreads();
+        sh[tid] += v;
+        __syncthreads();
+    }
+    return sh[tid];
+}
+
+// One count per block.  Writing per block instead of accumulating a global
+// counter keeps the order of the entries independent of scheduling.
+__global__ void masked_counts_kernel(const uint8_t* mask, Geo g, int64_t* counts) {
+    extern __shared__ int64_t sh[];
+    const int tid = threadIdx.x;
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + tid;
+    const int64_t hit = (i < g.n && mask[geo_offset(g, i, g.d_stride)] != 0) ? 1 : 0;
+    block_inclusive_scan(hit, sh);
+    if (tid == blockDim.x - 1) counts[blockIdx.x] = sh[tid];
+}
+
+// Exclusive prefix over the per-block counts in block order, plus the grand
+// total.  One block of threads walks the counts in contiguous chunks so the
+// scan stays deterministic for any number of blocks.
+__global__ void masked_scan_kernel(const int64_t* counts, int64_t block_count, int64_t* offsets,
+                                   int64_t* total) {
+    extern __shared__ int64_t sh[];
+    const int tid = threadIdx.x;
+    const int threads = static_cast<int>(blockDim.x);
+    const int64_t chunk = (block_count + threads - 1) / threads;
+    int64_t sum = 0;
+    for (int64_t k = 0; k < chunk; ++k) {
+        const int64_t idx = static_cast<int64_t>(tid) * chunk + k;
+        if (idx < block_count) sum += counts[idx];
+    }
+    sh[tid] = sum;
+    __syncthreads();
+    for (int off = 1; off < threads; off <<= 1) {
+        const int64_t v = tid >= off ? sh[tid - off] : 0;
+        __syncthreads();
+        sh[tid] += v;
+        __syncthreads();
+    }
+    int64_t running = sh[tid] - sum;
+    for (int64_t k = 0; k < chunk; ++k) {
+        const int64_t idx = static_cast<int64_t>(tid) * chunk + k;
+        if (idx < block_count) {
+            offsets[idx] = running;
+            running += counts[idx];
+        }
+    }
+    if (tid == threads - 1) *total = sh[tid];
+}
+
+extern "C" int tp_musa_masked_count(const void* mask, Geo g, void* counts, void* offsets,
+                                    void* total, musaStream_t s) {
+    if (g.n == 0) return 0;
+    const int block = 256;
+    const int64_t blocks = (g.n + block - 1) / block;
+    masked_counts_kernel<<<static_cast<unsigned int>(blocks), block, block * sizeof(int64_t), s>>>(
+        static_cast<const uint8_t*>(mask), g, static_cast<int64_t*>(counts));
+    masked_scan_kernel<<<1, 1024, 1024 * sizeof(int64_t), s>>>(
+        static_cast<const int64_t*>(counts), blocks, static_cast<int64_t*>(offsets),
+        static_cast<int64_t*>(total));
+    return static_cast<int>(musaGetLastError());
+}
+
+// Streams the selected entries into a compact output in mask order.  Each
+// block writes at the offset the scan assigned to its block index, so the
+// result order follows the mask and not the scheduler.
+template <typename T>
+__global__ void masked_select_kernel(T* dst, const T* src, const uint8_t* mask,
+                                     const int64_t* offsets, Geo g) {
+    extern __shared__ int64_t sh[];
+    const int tid = threadIdx.x;
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + tid;
+    const int64_t hit = (i < g.n && mask[geo_offset(g, i, g.d_stride)] != 0) ? 1 : 0;
+    block_inclusive_scan(hit, sh);
+    const int64_t before = tid > 0 ? sh[tid - 1] : 0;
+    if (hit) dst[offsets[blockIdx.x] + before] = src[geo_offset(g, i, g.a_stride)];
+}
+
+// Inverse of the selection: consumes the source in mask order and writes it
+// at the selected positions of the contiguous output.
+template <typename T>
+__global__ void masked_scatter_kernel(T* dst, const T* src, const uint8_t* mask,
+                                      const int64_t* offsets, Geo g) {
+    extern __shared__ int64_t sh[];
+    const int tid = threadIdx.x;
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + tid;
+    const int64_t hit = (i < g.n && mask[geo_offset(g, i, g.d_stride)] != 0) ? 1 : 0;
+    block_inclusive_scan(hit, sh);
+    const int64_t before = tid > 0 ? sh[tid - 1] : 0;
+    if (hit) dst[i] = src[offsets[blockIdx.x] + before];
+}
+
+#define TP_MASKED_SELECT_CASE(name, type)                                               \
+    case name:                                                                          \
+        masked_select_kernel<type>                                                      \
+            <<<static_cast<unsigned int>(blocks), block, block * sizeof(int64_t), s>>>(  \
+                static_cast<type*>(dst), static_cast<const type*>(src),                  \
+                static_cast<const uint8_t*>(mask), static_cast<const int64_t*>(offsets), \
+                g);                                                                      \
+        break;
+
+extern "C" int tp_musa_masked_select(void* dst, const void* src, const void* mask, int dtype,
+                                     Geo g, const void* offsets, musaStream_t s) {
+    if (g.n == 0) return 0;
+    const int block = 256;
+    const int64_t blocks = (g.n + block - 1) / block;
+    switch (dtype) {
+        TP_MASKED_SELECT_CASE(F32, float)
+        TP_MASKED_SELECT_CASE(F64, double)
+        TP_MASKED_SELECT_CASE(F16, __half)
+        TP_MASKED_SELECT_CASE(BF16, __mt_bfloat16)
+        TP_MASKED_SELECT_CASE(I32, int32_t)
+        TP_MASKED_SELECT_CASE(I64, int64_t)
+        TP_MASKED_SELECT_CASE(I16, int16_t)
+        TP_MASKED_SELECT_CASE(I8, int8_t)
+        TP_MASKED_SELECT_CASE(U8, uint8_t)
+        TP_MASKED_SELECT_CASE(BOOL, bool)
+        default: return 1;
+    }
+    return static_cast<int>(musaGetLastError());
+}
+
+#define TP_MASKED_SCATTER_CASE(name, type)                                              \
+    case name:                                                                          \
+        masked_scatter_kernel<type>                                                     \
+            <<<static_cast<unsigned int>(blocks), block, block * sizeof(int64_t), s>>>(  \
+                static_cast<type*>(dst), static_cast<const type*>(src),                  \
+                static_cast<const uint8_t*>(mask), static_cast<const int64_t*>(offsets), \
+                g);                                                                      \
+        break;
+
+extern "C" int tp_musa_masked_scatter(void* dst, const void* src, const void* mask, int dtype,
+                                      Geo g, const void* offsets, musaStream_t s) {
+    if (g.n == 0) return 0;
+    const int block = 256;
+    const int64_t blocks = (g.n + block - 1) / block;
+    switch (dtype) {
+        TP_MASKED_SCATTER_CASE(F32, float)
+        TP_MASKED_SCATTER_CASE(F64, double)
+        TP_MASKED_SCATTER_CASE(F16, __half)
+        TP_MASKED_SCATTER_CASE(BF16, __mt_bfloat16)
+        TP_MASKED_SCATTER_CASE(I32, int32_t)
+        TP_MASKED_SCATTER_CASE(I64, int64_t)
+        TP_MASKED_SCATTER_CASE(I16, int16_t)
+        TP_MASKED_SCATTER_CASE(I8, int8_t)
+        TP_MASKED_SCATTER_CASE(U8, uint8_t)
+        TP_MASKED_SCATTER_CASE(BOOL, bool)
+        default: return 1;
+    }
+    return static_cast<int>(musaGetLastError());
+}
+
 #define TP_WHERE_CASE(name, type)                                             \
     case name:                                                                 \
         where_kernel<type><<<grid, block, 0, s>>>(dst, cond, a, b, g);        \

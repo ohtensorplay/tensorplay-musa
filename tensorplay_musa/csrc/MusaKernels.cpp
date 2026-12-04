@@ -173,6 +173,15 @@ Geo make_cond_geo(const Tensor& cond, const Tensor& a, const Tensor& b, const Te
     return g;
 }
 
+Geo make_broadcast_geo(const Tensor& values, const Tensor& mask,
+                       const std::vector<int64_t>& shape) {
+    Geo g;
+    fill_geo(g, shape, std::vector<int64_t>(shape.size(), 0), g.c_stride);
+    broadcast_strides(values, shape.size(), g.a_stride);
+    broadcast_strides(mask, shape.size(), g.d_stride);
+    return g;
+}
+
 Geo make_geo(const Tensor& a, const Tensor& out) {
     Geo g;
     const auto sizes = out.sizes().vec();

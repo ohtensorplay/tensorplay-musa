@@ -46,9 +46,10 @@ need, then widens native coverage. This file tracks that order.
    `tensorplay.distributed` as the `mccl` backend.
 4. **Graph capture.** Keep the allocator hooks already present and add
    capture begin/end/invoke entry points mirroring the MLU backend.
-5. **Indexing and selection kernels.** `gather`, `scatter`, `scatter_reduce`,
-   `index_select`, `masked_select`, `where`, `take` and `put`, all with
-   broadcasting and dtype-preserving index handling.
+5. **Indexing and selection kernels.** `scatter`, `scatter_reduce`, `take`,
+   `put`, `index_add`, `index_copy` and the scatter backwards, all with
+   broadcasting and dtype-preserving index handling.  (`index_select`,
+   `gather`, `masked_select`, `masked_scatter` and `where` are done.)
 6. **Performance work.** Vectorized (`float4`/half2) elementwise kernels,
    multi-block reductions for very large tensors, and a tuned strided copy for
    transposes.
