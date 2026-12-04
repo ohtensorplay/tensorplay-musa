@@ -287,3 +287,70 @@ def test_profiler_reports_device_time():
             # Each kernel joined to the operation that launched it.
             kernels = [r for r in prof.kineto_results() if r.activity_type() == "gpu_kernel"]
             assert kernels and all(r.op_slot() is not None for r in kernels)
+
+
+# -- convolution -------------------------------------------------------------
+
+CONV_CASES = [
+    # dims, input shape, weight shape, bias shape, stride, padding, dilation, groups
+    (2, (2, 4, 9, 8), (6, 4, 3, 3), (6,), 1, 1, 1, 1),
+    (2, (2, 4, 9, 8), (6, 2, 3, 3), (6,), 2, 1, 2, 2),
+    (2, (1, 8, 7, 7), (8, 4, 3, 3), None, 1, 0, 1, 2),
+    (1, (2, 4, 11), (6, 4, 3), (6,), 2, 1, 1, 1),
+    (3, (1, 4, 5, 6, 7), (3, 4, 3, 2, 2), None, 1, 1, 1, 1),
+]
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("dims,shape,wshape,bshape,stride,pad,dil,groups", CONV_CASES)
+def test_conv(dtype, dims, shape, wshape, bshape, stride, pad, dil, groups):
+    x = rand(*shape, dtype=dtype)
+    w = rand(*wshape, dtype=dtype)
+    b = rand(*bshape, dtype=dtype) if bshape else None
+    fn = getattr(tp.nn.functional, f"conv{dims}d")
+    want = fn(x.float(), w.float(), None if b is None else b.float(), stride, pad, dil, groups)
+    got = fn(x.to("musa"), w.to("musa"), None if b is None else b.to("musa"),
+             stride, pad, dil, groups)
+    close(got, want, dtype, scale=wshape[1] * 8.0)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize(
+    "dims,shape,wshape,bshape,stride,pad,groups,dil",
+    [
+        (2, (2, 4, 5, 5), (4, 2, 3, 3), (4,), 2, 1, 2, 1),
+        (1, (2, 3, 7), (3, 2, 3), (2,), 2, 1, 1, 1),
+    ],
+)
+def test_conv_transpose(dtype, dims, shape, wshape, bshape, stride, pad, groups, dil):
+    x = rand(*shape, dtype=dtype)
+    w = rand(*wshape, dtype=dtype)
+    b = rand(*bshape, dtype=dtype)
+    fn = getattr(tp.nn.functional, f"conv_transpose{dims}d")
+    want = fn(x.float(), w.float(), b.float(), stride, pad, 0, groups, dil)
+    got = fn(x.to("musa"), w.to("musa"), b.to("musa"), stride, pad, 0, groups, dil)
+    close(got, want, dtype, scale=wshape[1] * 8.0)
+
+
+@pytest.mark.parametrize("dtype", [tp.float32, tp.float16])
+def test_conv_training_matches_host(dtype):
+    tp.manual_seed(0)
+    model = tp.nn.Sequential(
+        tp.nn.Conv2d(3, 5, 3, padding=1),
+        tp.nn.ReLU(),
+        tp.nn.Conv2d(5, 2, 3, stride=2, padding=1),
+    )
+    x = tp.randn(2, 3, 8, 8).to(dtype)
+    grads = {}
+    for device in ("cpu", "musa"):
+        model.to(device)
+        model.zero_grad()
+        loss = model(x.to(device)).square().mean()
+        loss.backward()
+        grads[device] = (loss.detach().cpu(), [p.grad.cpu() for p in model.parameters()])
+    ref_loss, ref_grads = grads["cpu"]
+    loss, got = grads["musa"]
+    assert abs(loss.item() - ref_loss.item()) <= 1e-3 * max(abs(ref_loss.item()), 1.0)
+    tol = 1e-4 if dtype == tp.float32 else 1e-2
+    for g, r in zip(got, ref_grads):
+        assert (g - r).abs().max().item() <= tol * max(r.abs().max().item(), 1.0)
