@@ -26,7 +26,7 @@ _LOCK = threading.Lock()
 
 _C_SRC = os.path.dirname(os.path.abspath(__file__))
 _CSRC = os.path.join(_C_SRC, "csrc")
-_KERNELS = os.path.join(_CSRC, "kernels")
+_KERNELS = os.path.join(_C_SRC, "kernels")
 
 
 def musa_home() -> str:
@@ -53,7 +53,14 @@ def _host_compiler() -> str:
 
 
 def _arch() -> str:
-    return os.environ.get("TP_MUSA_ARCH") or "mp_21"
+    """Optional offload architecture; empty bundles every supported one.
+
+    ``mcc`` can emit a fat binary with one device image per architecture and
+    the runtime selects the one matching the card, so an unset override is
+    both portable and safe.  Set ``TP_MUSA_ARCH`` (for example ``mp_22``) to
+    build a single image for a known fleet.
+    """
+    return os.environ.get("TP_MUSA_ARCH", "")
 
 
 def _cache_root() -> str:
@@ -149,19 +156,20 @@ def build(name: str = "tensorplay_musa", verbose: bool = False) -> ctypes.CDLL:
     device_compiler = mcc()
     include_flags = " ".join(f"-I{path}" for path in includes)
     arch = _arch()
+    arch_flag = f"--offload-arch={arch} " if arch else ""
     host_flags = (
         f"-std=c++20 -O2 -fPIC -pthread -DTP_MUSA=1 {include_flags}"
     )
     device_flags = (
-        f"-std=c++20 -O3 -fPIC --offload-arch={arch} -DTP_MUSA=1 {include_flags}"
+        f"-std=c++20 -O3 -fPIC {arch_flag}-DTP_MUSA=1 {include_flags}"
     )
-    link_flags = (
-        "-shared -pthread "
-        + " ".join(f"-L{path}" for path in libdirs)
-        + " -lp10 -lmusart -lmublas -lmublasLt -lmufft"
-        + " "
-        + " ".join(f"-Wl,-rpath,{path}" for path in libdirs)
-    )
+    link_dirs = " ".join(f"-L{path}" for path in libdirs)
+    link_libs = "-lp10 -lmusart -lmublas -lmublasLt -lmufft"
+    link_rpaths = " ".join(f"-Wl,-rpath,{path}" for path in libdirs)
+    # Libraries must follow the objects: with ``--as-needed`` (the default on
+    # this toolchain) a library listed before them is dropped, leaving the
+    # produced shared object with unresolved symbols.
+    link_flags = f"-shared -pthread {link_dirs} {link_libs} {link_rpaths}"
     headers = _native_headers()
     key = _key(sources, host_flags + "|" + device_flags + "|" + link_flags, headers)
 
@@ -209,7 +217,17 @@ def build(name: str = "tensorplay_musa", verbose: bool = False) -> ctypes.CDLL:
             os.close(fd)
             try:
                 _run(
-                    [host_compiler, *link_flags.split(), *objects, "-o", partial],
+                    [
+                        host_compiler,
+                        "-shared",
+                        "-pthread",
+                        *objects,
+                        *link_dirs.split(),
+                        *link_libs.split(),
+                        *link_rpaths.split(),
+                        "-o",
+                        partial,
+                    ],
                     name,
                     verbose,
                 )
