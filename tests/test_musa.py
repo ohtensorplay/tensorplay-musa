@@ -428,6 +428,7 @@ def test_avg_pool_ceil_and_divisor(dtype):
     [
         (2, (2, 3, 7, 8), (3, 4)),
         (2, (2, 3, 7, 8), (1, 1)),
+        (2, (2, 3, 4, 5), (7, 9)),
         (1, (2, 3, 11), (5,)),
         (3, (1, 2, 5, 6, 7), (2, 3, 4)),
     ],
@@ -443,6 +444,7 @@ def test_adaptive_avg_pool_matches_host(dtype, dims, shape, out):
     "dims,shape,out",
     [
         (2, (2, 3, 7, 8), (3, 4)),
+        (2, (2, 3, 4, 5), (7, 9)),
         (1, (2, 3, 11), (5,)),
         (3, (1, 2, 5, 6, 7), (2, 3, 4)),
     ],
@@ -454,6 +456,18 @@ def test_adaptive_max_pool_matches_host(dtype, dims, shape, out):
     got_v, got_i = fn(x.to("musa"), out, return_indices=True)
     close(got_v, want_v, dtype)
     same_indices(got_i, want_i)
+
+
+def test_pool_matches_host_on_strided_input():
+    tp.manual_seed(0)
+    x = tp.randn(2, 8, 7, 9)[:, ::2]
+    assert not x.is_contiguous()
+    close(tp.nn.functional.max_pool2d(x.to("musa"), 2, 2),
+          tp.nn.functional.max_pool2d(x, 2, 2))
+    close(tp.nn.functional.avg_pool2d(x.to("musa"), 3, 2, 1),
+          tp.nn.functional.avg_pool2d(x, 3, 2, 1))
+    close(tp.nn.functional.adaptive_avg_pool2d(x.to("musa"), (2, 3)),
+          tp.nn.functional.adaptive_avg_pool2d(x, (2, 3)))
 
 
 def test_pooling_training_matches_host():
