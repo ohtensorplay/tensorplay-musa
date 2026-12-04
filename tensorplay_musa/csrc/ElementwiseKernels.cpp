@@ -1,6 +1,7 @@
 // Elementwise unary math and binary arithmetic on MUSA kernels, with the
 // scalar forms folded into one affine transform.
 
+#include <cmath>
 #include <optional>
 
 #include "CpuFallback.h"
@@ -163,9 +164,14 @@ std::optional<Tensor> affine_native(const Tensor& self, double alpha, double bet
                                     const std::optional<Tensor>& out, DType dtype) {
     if (!self.device().is_privateuse1()) return std::nullopt;
     const int index = index_of(self.device());
-    // Integer scalars change an integer tensor's dtype on the host, so those
-    // calls are left to the fallback.
-    if (!native_float(self.dtype(), index)) return std::nullopt;
+    // An integer tensor takes an affine transform only when the coefficients
+    // are integers too and the result keeps the same width, so the arithmetic
+    // is exact.  Everything else that is not a device float stays on the
+    // fallback, where the promotion rules live.
+    const bool integral_affine =
+        isIntegralType(self.dtype(), false) && dtype == self.dtype() &&
+        alpha == std::floor(alpha) && beta == std::floor(beta);
+    if (!native_float(self.dtype(), index) && !integral_affine) return std::nullopt;
     const auto code = dtype_code(dtype);
     if (!code) return std::nullopt;
     const Tensor x = to_dtype(contiguous_on_device(self), dtype);

@@ -112,6 +112,21 @@ def test_scalar_forms_and_host_scalars(dtype):
     close(da / 4.0, a / 4.0, dtype)
 
 
+@pytest.mark.parametrize("dtype", [tp.int64, tp.int32])
+def test_integer_scalar_arithmetic(dtype):
+    a = tp.arange(12, dtype=dtype).reshape(3, 4)
+    da = a.to("musa")
+    assert tp.equal((da + 5).cpu(), a + 5)
+    assert tp.equal((da - 3).cpu(), a - 3)
+    assert tp.equal((6 - da).cpu(), 6 - a)
+    assert tp.equal((da * 2).cpu(), a * 2)
+    da2 = a.to("musa")
+    da2.add_(1)
+    assert tp.equal(da2.cpu(), a + 1)
+    da2.mul_(3)
+    assert tp.equal(da2.cpu(), (a + 1) * 3)
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_in_place(dtype):
     a = rand(5, 7, dtype=dtype)
@@ -196,6 +211,18 @@ def test_long_reductions(dtype):
     close(a.to("musa").sum(), a.sum(), dtype)
     a2 = rand(64, 1023, dtype=dtype)
     close(a2.to("musa").sum(dim=1), a2.sum(dim=1), dtype, scale=4.0)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("dims", [[0, 2], [0, 2, 3], [1, 3], [0, 1, 3]])
+@pytest.mark.parametrize("keepdim", [True, False])
+def test_reductions_over_separated_axes(dtype, dims, keepdim):
+    a = rand(3, 4, 5, 7, dtype=dtype)
+    da = a.to("musa")
+    close(da.sum(dim=dims, keepdim=keepdim), a.sum(dim=dims, keepdim=keepdim), dtype, scale=4.0)
+    close(da.mean(dim=dims, keepdim=keepdim), a.mean(dim=dims, keepdim=keepdim), dtype, scale=4.0)
+    close(da.amax(dim=dims, keepdim=keepdim), a.amax(dim=dims, keepdim=keepdim), dtype)
+    close(da.amin(dim=dims, keepdim=keepdim), a.amin(dim=dims, keepdim=keepdim), dtype)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)

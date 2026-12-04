@@ -88,9 +88,10 @@ std::optional<Tensor> reduce_dims(const Tensor& self, std::vector<int64_t> dims,
         return keepdim ? std::optional<Tensor>(out) : std::nullopt;
     }
 
-    // Full reduction, or one contiguous block of axes.  A reduction over
-    // separated axes has no single outer/reduce/inner split and runs on the
-    // host.
+    // Full reduction, or one contiguous block of axes, maps onto a single
+    // outer/reduce/inner split.  Segments separated by kept axes are packed
+    // first: the kept axes move to the front, the reduced ones to the back,
+    // and the same kernel then sees one contiguous reduction block.
     int64_t first = -1, last = -1;
     for (int64_t i = 0; i < dims_count; ++i) {
         if (!reduced[static_cast<size_t>(i)]) continue;
@@ -101,7 +102,40 @@ std::optional<Tensor> reduce_dims(const Tensor& self, std::vector<int64_t> dims,
     for (int64_t i = first; i <= last; ++i) {
         if (!reduced[static_cast<size_t>(i)]) contiguous_axes = false;
     }
-    if (!contiguous_axes) return std::nullopt;
+    if (!contiguous_axes) {
+        std::vector<int64_t> perm;
+        std::vector<int64_t> inv(static_cast<size_t>(dims_count));
+        for (int64_t i = 0; i < dims_count; ++i) {
+            if (!reduced[static_cast<size_t>(i)]) perm.push_back(i);
+        }
+        for (int64_t i = 0; i < dims_count; ++i) {
+            if (reduced[static_cast<size_t>(i)]) perm.push_back(i);
+        }
+        for (int64_t i = 0; i < dims_count; ++i) {
+            inv[static_cast<size_t>(perm[static_cast<size_t>(i)])] = i;
+        }
+
+        const Tensor packed = contiguous_on_device(x.permute(perm));
+        int64_t outer = 1, count = 1;
+        for (int64_t i = 0; i < dims_count; ++i) {
+            if (reduced[static_cast<size_t>(i)]) count *= sizes[static_cast<size_t>(i)];
+            else outer *= sizes[static_cast<size_t>(i)];
+        }
+        const Tensor rows = packed.reshape({outer, count});
+        Tensor part = empty_on({outer, 1}, out_dtype, index);
+        DeviceGuard guard(index);
+        check_launch(tp_musa_reduce_dim(rows.data_ptr(), part.data_ptr(), *code, *code, outer,
+                                        count, 1, op, stream(index)),
+                     "reduce_dim");
+        std::vector<int64_t> packed_keep;
+        for (int64_t i : perm) {
+            packed_keep.push_back(reduced[static_cast<size_t>(i)] ? 1 : sizes[static_cast<size_t>(i)]);
+        }
+        const Tensor restored =
+            contiguous_on_device(part.reshape(packed_keep).permute(inv));
+        if (keepdim) return restored;
+        return restored.reshape(final_shape);
+    }
 
     DeviceGuard guard(index);
     if (first == 0 && last == dims_count - 1) {
