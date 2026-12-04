@@ -264,3 +264,26 @@ def test_memory_statistics():
     assert tp.musa.memory_allocated() == before
     tp.musa.empty_cache()
     assert tp.musa.memory_reserved() >= tp.musa.memory_allocated()
+
+# -- profiler ----------------------------------------------------------------
+
+def test_profiler_reports_device_time():
+    from tensorplay.profiler import ProfilerActivity, profile, supported_activities
+
+    assert ProfilerActivity.PrivateUse1 in supported_activities()
+    a = rand(512, 512).to("musa")
+    tp.mm(a, a)
+    # Kernel-level records (when the activity library loads) and event pairs.
+    for options in ({}, {"gpu_timing": True, "gpu_trace": False}):
+        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1],
+                     **options) as prof:
+            for _ in range(3):
+                tp.mm(a, a).relu()
+        rows = {row.key: row for row in prof.key_averages()}
+        assert rows["mm"].count == 3 and rows["mm"].device_time_total > 0, options
+        assert rows["relu"].device_time_total > 0, options
+        assert "MUSA" in prof.key_averages().table(sort_by="device_time_total", row_limit=5)
+        if prof.device_trace:
+            # Each kernel joined to the operation that launched it.
+            kernels = [r for r in prof.kineto_results() if r.activity_type() == "gpu_kernel"]
+            assert kernels and all(r.op_slot() is not None for r in kernels)
