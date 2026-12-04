@@ -41,6 +41,24 @@ struct Geo {
     int64_t c_stride[kMaxMusaDims] = {};
 };
 
+// Pooling window geometry, layout-compatible with the device struct in
+// kernels/pool.mu.  Up to three spatial axes; hidden axes carry in=out=k=1.
+struct Pool {
+    int sp = 2;
+    int64_t n = 0;
+    int64_t c = 0;
+    int64_t in[3] = {1, 1, 1};
+    int64_t out[3] = {1, 1, 1};
+    int k[3] = {1, 1, 1};
+    int s[3] = {1, 1, 1};
+    int pad[3] = {0, 0, 0};
+    int d[3] = {1, 1, 1};
+    int mode = 0;       // 0 = maximum, 1 = average
+    int adaptive = 0;
+    int include_pad = 1;
+    int64_t divisor = 0;  // average only; 0 means derive it
+};
+
 std::optional<int> dtype_code(DType dtype);
 
 // Whether the backend computes this dtype natively on device ``index``.
@@ -94,6 +112,13 @@ int tp_musa_reduce_dim(const void* src, void* dst, int dtype, int acc, int64_t o
                        int64_t reduce, int64_t inner, int op, musaStream_t s);
 int tp_musa_softmax(const void* src, void* dst, int dtype, int64_t rows, int64_t cols, int log,
                     musaStream_t s);
+int tp_musa_pool_forward(const void* src, void* dst, int64_t* idx, int dtype, Pool p,
+                         musaStream_t s);
+int tp_musa_pool_backward(const void* grad_out, const void* src, void* grad_in, int dtype,
+                          Pool p, musaStream_t s);
+int tp_musa_pool_backward_indices(const void* grad_out, const void* indices, void* grad_in,
+                                  int dtype, int64_t total, int64_t out_spatial, int64_t in_plane,
+                                  musaStream_t s);
 }
 
 } // namespace musa

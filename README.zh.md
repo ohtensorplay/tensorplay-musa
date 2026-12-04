@@ -33,8 +33,10 @@ print(y.item())
 | 归约 | `sum`、`mean`、`amax`、`amin` | 设备归约（块内树形） |
 | Softmax | `softmax`、`log_softmax`、`_softmax`、`_log_softmax` | 设备行 Softmax |
 | 矩阵乘 | `mm`、`bmm`、`matmul`、`addmm`、`linear` | muBLAS（`mublasGemmEx`） |
+| 卷积 | `conv1d/2d/3d`、`conv_transpose1d/2d/3d` 及其反向 | muDNN 描述符与算法 |
+| 池化 | `max_pool1d/2d/3d`、`avg_pool1d/2d/3d`、自适应形式及反向 | 设备窗口内核 |
 
-其余算子——卷积、池化、归一化、索引、卷积反向等——由 TensorPlay 的通用主机回退
+其余算子——归一化、索引等——由 TensorPlay 的通用主机回退
 执行：输入拷到主机、运行 CPU 内核、结果拷回设备。结果正确但速度慢；后续用
 muDNN 与 muBLASLt 逐步替换。
 
@@ -98,7 +100,7 @@ print(prof.device_kernels().table())  # 显卡实际执行的 kernel
 ## 状态
 
 上述原生覆盖已在 MTT S4000 上实现并验证。以下仍刻意走主机回退，是下一阶段目标：
-muDNN 卷积/池化/BatchNorm/激活、大矩阵乘的 muBLASLt、MCCL 集合通信、图捕获。
+muDNN BatchNorm/激活、大矩阵乘的 muBLASLt、MCCL 集合通信、图捕获。
 详见 [`docs/roadmap.md`](docs/roadmap.md)。
 
 ## 许可证

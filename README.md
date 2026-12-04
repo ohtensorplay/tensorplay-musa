@@ -35,8 +35,10 @@ print(y.item())
 | Reductions | `sum`, `mean`, `amax`, `amin` | device reductions (block tree) |
 | Softmax | `softmax`, `log_softmax`, `_softmax`, `_log_softmax` | device row softmax |
 | Matrix products | `mm`, `bmm`, `matmul`, `addmm`, `linear` | muBLAS (`mublasGemmEx`) |
+| Convolutions | `conv1d/2d/3d`, `conv_transpose1d/2d/3d`, their gradients | muDNN descriptors and algorithms |
+| Pooling | `max_pool1d/2d/3d`, `avg_pool1d/2d/3d`, adaptive forms, gradients | device window kernels |
 
-Everything else — convolutions, pooling, normalization, indexing, their
+Everything else — normalization, indexing, their
 backwards, and so on — is served by TensorPlay's generic host fallback: inputs
 move to the host, the CPU kernel runs, and the result moves back. That is
 correct but slow; the plan is to replace the fallback piecewise with muDNN and
@@ -128,8 +130,8 @@ tensorplay_musa/
 
 The native coverage above is implemented and tested on an MTT S4000. The
 following are deliberately still on the host fallback and are the next
-milestones: muDNN convolution/pooling/batch-norm/activation, muBLASLt for large
-matrix products, MCCL collectives, and graph capture. See
+milestones: muDNN batch-norm and activation, muBLASLt for large matrix
+products, MCCL collectives, and graph capture. See
 [`docs/roadmap.md`](docs/roadmap.md).
 
 ## License

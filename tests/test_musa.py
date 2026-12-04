@@ -354,3 +354,127 @@ def test_conv_training_matches_host(dtype):
     tol = 1e-4 if dtype == tp.float32 else 1e-2
     for g, r in zip(got, ref_grads):
         assert (g - r).abs().max().item() <= tol * max(r.abs().max().item(), 1.0)
+
+
+# -- pooling -----------------------------------------------------------------
+
+POOL_CASES = [
+    # dims, input shape, kernel, stride, padding, dilation
+    (2, (2, 3, 7, 8), (2, 2), (2, 2), (0, 0), (1, 1)),
+    (2, (2, 3, 7, 8), (3, 3), (2, 2), (1, 1), (1, 1)),
+    (2, (2, 3, 7, 8), (2, 2), (1, 1), (0, 0), (2, 2)),
+    (1, (2, 3, 11), (3,), (2,), (1,), (1,)),
+    (3, (1, 2, 5, 6, 7), (2, 2, 2), (2, 2, 2), (0, 0, 0), (1, 1, 1)),
+]
+
+
+def same_indices(actual, expected):
+    assert tuple(actual.shape) == tuple(expected.shape)
+    assert actual.dtype == tp.int64
+    assert tp.equal(actual.cpu(), expected), (actual.cpu(), expected)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("dims,shape,k,s,p,d", POOL_CASES)
+def test_max_pool_matches_host(dtype, dims, shape, k, s, p, d):
+    x = rand(*shape, dtype=dtype)
+    fn = getattr(tp.nn.functional, f"max_pool{dims}d")
+    want = fn(x.float(), k, s, p, d)
+    got = fn(x.to("musa"), k, s, p, d)
+    close(got, want, dtype)
+    # The 1-D positions-reporting form is a host op that carries half
+    # operands through its CPU implementation, which supports float32 only.
+    if dims == 1 and dtype != tp.float32:
+        return
+    want_v, want_i = fn(x.float(), k, s, p, d, return_indices=True)
+    got_v, got_i = fn(x.to("musa"), k, s, p, d, return_indices=True)
+    close(got_v, want_v, dtype)
+    same_indices(got_i, want_i)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize(
+    "dims,shape,k,s,p",
+    [
+        (2, (2, 3, 7, 8), (2, 2), (2, 2), (0, 0)),
+        (2, (2, 3, 7, 8), (3, 3), (2, 2), (1, 1)),
+        (1, (2, 3, 11), (3,), (2,), (1,)),
+        (3, (1, 2, 5, 6, 7), (2, 2, 2), (2, 2, 2), (0, 0, 0)),
+    ],
+)
+@pytest.mark.parametrize("count_include_pad", [True, False])
+def test_avg_pool_matches_host(dtype, dims, shape, k, s, p, count_include_pad):
+    x = rand(*shape, dtype=dtype)
+    fn = getattr(tp.nn.functional, f"avg_pool{dims}d")
+    want = fn(x.float(), k, s, p, False, count_include_pad)
+    got = fn(x.to("musa"), k, s, p, False, count_include_pad)
+    close(got, want, dtype)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_avg_pool_ceil_and_divisor(dtype):
+    x = rand(2, 3, 7, 8, dtype=dtype)
+    fn = tp.nn.functional.avg_pool2d
+    for kwargs in (
+        dict(kernel_size=3, stride=2, padding=1, ceil_mode=True),
+        dict(kernel_size=3, stride=2, padding=1, divisor_override=5),
+    ):
+        close(fn(x.to("musa"), **kwargs), fn(x.float(), **kwargs), dtype)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize(
+    "dims,shape,out",
+    [
+        (2, (2, 3, 7, 8), (3, 4)),
+        (2, (2, 3, 7, 8), (1, 1)),
+        (1, (2, 3, 11), (5,)),
+        (3, (1, 2, 5, 6, 7), (2, 3, 4)),
+    ],
+)
+def test_adaptive_avg_pool_matches_host(dtype, dims, shape, out):
+    x = rand(*shape, dtype=dtype)
+    fn = getattr(tp.nn.functional, f"adaptive_avg_pool{dims}d")
+    close(fn(x.to("musa"), out), fn(x.float(), out), dtype)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize(
+    "dims,shape,out",
+    [
+        (2, (2, 3, 7, 8), (3, 4)),
+        (1, (2, 3, 11), (5,)),
+        (3, (1, 2, 5, 6, 7), (2, 3, 4)),
+    ],
+)
+def test_adaptive_max_pool_matches_host(dtype, dims, shape, out):
+    x = rand(*shape, dtype=dtype)
+    fn = getattr(tp.nn.functional, f"adaptive_max_pool{dims}d")
+    want_v, want_i = fn(x.float(), out, return_indices=True)
+    got_v, got_i = fn(x.to("musa"), out, return_indices=True)
+    close(got_v, want_v, dtype)
+    same_indices(got_i, want_i)
+
+
+def test_pooling_training_matches_host():
+    tp.manual_seed(0)
+    model = tp.nn.Sequential(
+        tp.nn.Conv2d(3, 4, 3, padding=1),
+        tp.nn.MaxPool2d(2, 2),
+        tp.nn.ReLU(),
+        tp.nn.AvgPool2d(2, 2),
+        tp.nn.AdaptiveAvgPool2d(1),
+    )
+    x = tp.randn(2, 3, 8, 8)
+    grads = {}
+    for device in ("cpu", "musa"):
+        model.to(device)
+        model.zero_grad()
+        loss = model(x.to(device)).square().mean()
+        loss.backward()
+        grads[device] = (loss.detach().cpu(), [p.grad.cpu() for p in model.parameters()])
+    ref_loss, ref_grads = grads["cpu"]
+    loss, got = grads["musa"]
+    assert abs(loss.item() - ref_loss.item()) <= 1e-3 * max(abs(ref_loss.item()), 1.0)
+    for g, r in zip(got, ref_grads):
+        assert (g - r).abs().max().item() <= 1e-4 * max(r.abs().max().item(), 1.0)
