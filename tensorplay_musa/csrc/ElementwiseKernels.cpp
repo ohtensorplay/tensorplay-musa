@@ -50,6 +50,23 @@ enum BinaryOp : int {
     BIN_MIN,
 };
 
+// Logical op codes, matching kernels/device.h.
+enum LogicOp : int {
+    LOG_AND = 0,
+    LOG_OR,
+    LOG_XOR,
+};
+
+// Comparison op codes, matching kernels/device.h.
+enum CmpOp : int {
+    CMP_EQ = 0,
+    CMP_NE,
+    CMP_LT,
+    CMP_LE,
+    CMP_GT,
+    CMP_GE,
+};
+
 bool is_host_scalar(const Tensor& t) {
     return t.device().is_cpu() && t.numel() == 1 && t.dim() == 0;
 }
@@ -378,6 +395,129 @@ Tensor& div__scalar_kernel(Tensor& self, const Scalar& other) {
     return cpu_fallback::Kernel<"div_.Scalar", sig::div___Scalar>::call(self, other);
 }
 
+// ============================================================ comparisons
+
+// The width a tensor and a scalar are compared in.  A floating scalar meets a
+// floating tensor at the tensor's width, an integer tensor widens to float only
+// when the scalar itself is fractional, and the scalar never truncates into an
+// integer operand.
+DType comparison_dtype(DType tensor_dtype, const Scalar& scalar) {
+    if (scalar.dtype() == DType::Bool) return tensor_dtype;
+    if (isComplexType(scalar.dtype())) return tensor_dtype;
+    if (isFloatingType(scalar.dtype())) {
+        return isFloatingType(tensor_dtype) ? tensor_dtype : DType::Float32;
+    }
+    return tensor_dtype;
+}
+
+std::optional<Tensor> compare_native(const Tensor& a, const Tensor& b, int op) {
+    if (!a.device().is_privateuse1() || !b.device().is_privateuse1()) return std::nullopt;
+    if (index_of(a.device()) != index_of(b.device())) return std::nullopt;
+    if (a.dtype() != b.dtype()) return std::nullopt;
+    const DType dtype = a.dtype();
+    const auto code = dtype_code(dtype);
+    if (!code) return std::nullopt;
+    // Float64 comparisons stay on the host with the rest of double math.
+    if (dtype == DType::Float64) return std::nullopt;
+
+    const std::vector<int64_t> shape = broadcast_shape(a.sizes().vec(), b.sizes().vec());
+    const int index = index_of(a.device());
+    const Tensor result = empty_on(shape, DType::Bool, index);
+    const Tensor left = contiguous_on_device(a);
+    const Tensor right = contiguous_on_device(b);
+    if (result.numel() == 0) return result;
+    const Geo g = make_geo(left, right, result);
+    {
+        DeviceGuard guard(index);
+        check_launch(tp_musa_compare(result.data_ptr(), left.data_ptr(), right.data_ptr(), *code,
+                                     op, g, stream(index)),
+                     "compare");
+    }
+    return result;
+}
+
+std::optional<Tensor> compare_scalar_native(const Tensor& self, const Scalar& other, int op) {
+    if (!self.device().is_privateuse1()) return std::nullopt;
+    if (self.dtype() == DType::Float64) return std::nullopt;
+    const int index = index_of(self.device());
+    const DType common = comparison_dtype(self.dtype(), other);
+    const auto code = dtype_code(common);
+    if (!code) return std::nullopt;
+
+    const Tensor x = to_dtype(contiguous_on_device(self), common);
+    const Tensor result = empty_on(self.sizes().vec(), DType::Bool, index);
+    if (result.numel() == 0) return result;
+    {
+        DeviceGuard guard(index);
+        check_launch(tp_musa_compare_scalar(result.data_ptr(), x.data_ptr(), *code, op,
+                                            other.toDouble(), other.to<int64_t>(),
+                                            result.numel(), stream(index)),
+                     "compare_scalar");
+    }
+    return result;
+}
+
+std::optional<Tensor> logical_native(const Tensor& a, const Tensor& b, int op) {
+    if (!a.device().is_privateuse1() || !b.device().is_privateuse1()) return std::nullopt;
+    if (index_of(a.device()) != index_of(b.device())) return std::nullopt;
+    if (a.dtype() != b.dtype()) return std::nullopt;
+    const auto code = dtype_code(a.dtype());
+    if (!code) return std::nullopt;
+
+    const std::vector<int64_t> shape = broadcast_shape(a.sizes().vec(), b.sizes().vec());
+    const int index = index_of(a.device());
+    const Tensor result = empty_on(shape, DType::Bool, index);
+    const Tensor left = contiguous_on_device(a);
+    const Tensor right = contiguous_on_device(b);
+    if (result.numel() == 0) return result;
+    const Geo g = make_geo(left, right, result);
+    {
+        DeviceGuard guard(index);
+        check_launch(tp_musa_logical(result.data_ptr(), left.data_ptr(), right.data_ptr(), *code,
+                                     op, g, stream(index)),
+                     "logical");
+    }
+    return result;
+}
+
+#define TP_DEFINE_LOGICAL(NAME, OPCODE)                                              \
+    Tensor NAME##_kernel(const Tensor& self, const Tensor& other) {                  \
+        if (auto r = logical_native(self, other, OPCODE)) return *r;                 \
+        return cpu_fallback::Kernel<#NAME, sig::NAME>::call(self, other);            \
+    }
+
+TP_DEFINE_LOGICAL(logical_and, LOG_AND)
+TP_DEFINE_LOGICAL(logical_or, LOG_OR)
+TP_DEFINE_LOGICAL(logical_xor, LOG_XOR)
+#undef TP_DEFINE_LOGICAL
+
+// ``logical_not`` is the comparison of the operand against zero, which gives
+// the boolean result the operator reports.
+Tensor logical_not_kernel(const Tensor& self) {
+    if (auto r = compare_scalar_native(self, Scalar(int64_t(0)), CMP_EQ)) return *r;
+    return cpu_fallback::Kernel<"logical_not", sig::logical_not>::call(self);
+}
+
+#define TP_DEFINE_COMPARE(NAME, OPCODE)                                              \
+    Tensor NAME##_tensor_kernel(const Tensor& self, const Tensor& other) {           \
+        if (auto r = compare_native(self, other, OPCODE)) return *r;                 \
+        return cpu_fallback::Kernel<#NAME ".Tensor", sig::NAME##__Tensor>::call(     \
+            self, other);                                                            \
+    }                                                                                \
+    Tensor NAME##_scalar_kernel(const Tensor& self, const Scalar& other) {           \
+        if (auto r = compare_scalar_native(self, other, OPCODE)) return *r;          \
+        return cpu_fallback::Kernel<#NAME ".Scalar", sig::NAME##__Scalar>::call(     \
+            self, other);                                                            \
+    }
+
+TP_DEFINE_COMPARE(eq, CMP_EQ)
+TP_DEFINE_COMPARE(ne, CMP_NE)
+TP_DEFINE_COMPARE(lt, CMP_LT)
+TP_DEFINE_COMPARE(le, CMP_LE)
+TP_DEFINE_COMPARE(gt, CMP_GT)
+TP_DEFINE_COMPARE(ge, CMP_GE)
+#undef TP_DEFINE_COMPARE
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSAElementwiseKernels) {
@@ -415,6 +555,22 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSAElementwiseKernels) {
     m.impl("add_.Scalar", static_cast<sig::add___Scalar*>(&add__scalar_kernel));
     m.impl("mul_.Scalar", static_cast<sig::mul___Scalar*>(&mul__scalar_kernel));
     m.impl("div_.Scalar", static_cast<sig::div___Scalar*>(&div__scalar_kernel));
+    m.impl("eq.Tensor", static_cast<sig::eq__Tensor*>(&eq_tensor_kernel));
+    m.impl("eq.Scalar", static_cast<sig::eq__Scalar*>(&eq_scalar_kernel));
+    m.impl("ne.Tensor", static_cast<sig::ne__Tensor*>(&ne_tensor_kernel));
+    m.impl("ne.Scalar", static_cast<sig::ne__Scalar*>(&ne_scalar_kernel));
+    m.impl("lt.Tensor", static_cast<sig::lt__Tensor*>(&lt_tensor_kernel));
+    m.impl("lt.Scalar", static_cast<sig::lt__Scalar*>(&lt_scalar_kernel));
+    m.impl("le.Tensor", static_cast<sig::le__Tensor*>(&le_tensor_kernel));
+    m.impl("le.Scalar", static_cast<sig::le__Scalar*>(&le_scalar_kernel));
+    m.impl("gt.Tensor", static_cast<sig::gt__Tensor*>(&gt_tensor_kernel));
+    m.impl("gt.Scalar", static_cast<sig::gt__Scalar*>(&gt_scalar_kernel));
+    m.impl("ge.Tensor", static_cast<sig::ge__Tensor*>(&ge_tensor_kernel));
+    m.impl("ge.Scalar", static_cast<sig::ge__Scalar*>(&ge_scalar_kernel));
+    m.impl("logical_and", static_cast<sig::logical_and*>(&logical_and_kernel));
+    m.impl("logical_or", static_cast<sig::logical_or*>(&logical_or_kernel));
+    m.impl("logical_xor", static_cast<sig::logical_xor*>(&logical_xor_kernel));
+    m.impl("logical_not", static_cast<sig::logical_not*>(&logical_not_kernel));
 }
 
 } // namespace musa

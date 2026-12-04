@@ -106,6 +106,12 @@ int tp_musa_binary(void* dst, const void* a, const void* b, int dtype, int op, G
                    musaStream_t s);
 int tp_musa_affine(void* dst, const void* src, int dtype, double alpha, double beta, int64_t n,
                    musaStream_t s);
+int tp_musa_compare(void* dst, const void* a, const void* b, int dtype, int op, Geo g,
+                    musaStream_t s);
+int tp_musa_compare_scalar(void* dst, const void* src, int dtype, int op, double value,
+                           int64_t ivalue, int64_t n, musaStream_t s);
+int tp_musa_logical(void* dst, const void* a, const void* b, int dtype, int op, Geo g,
+                    musaStream_t s);
 int tp_musa_reduce_all(const void* src, void* dst, void* workspace, int dtype, int acc,
                        int64_t n, int op, musaStream_t s);
 int tp_musa_reduce_dim(const void* src, void* dst, int dtype, int acc, int64_t outer,

@@ -59,6 +59,21 @@ enum BinaryOp : int {
     BIN_MIN,
 };
 
+enum LogicOp : int {
+    LOG_AND = 0,
+    LOG_OR,
+    LOG_XOR,
+};
+
+enum CmpOp : int {
+    CMP_EQ = 0,
+    CMP_NE,
+    CMP_LT,
+    CMP_LE,
+    CMP_GT,
+    CMP_GE,
+};
+
 enum ReduceOp : int {
     RED_SUM = 0,
     RED_MEAN,

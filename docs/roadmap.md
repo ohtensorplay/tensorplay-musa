@@ -24,6 +24,9 @@ need, then widens native coverage. This file tracks that order.
   and their gradients.  Statistics use fused per-channel and per-row kernels
   that subtract the mean before squaring, so no normalization step leaves the
   device and no full-size intermediate is materialized for the moments.
+- Comparisons (`eq`, `ne`, `lt`, `le`, `gt`, `ge`) in tensor and scalar forms,
+  with broadcasting and weak-scalar promotion, and `logical_and`, `logical_or`,
+  `logical_xor`, `logical_not`.
 - Host fallback registration for every remaining operator.
 - Profiler integration: per-operation device time from stream events, and
   kernel/copy/fill tracing through MUPTI, each kernel joined to the operation
@@ -43,9 +46,9 @@ need, then widens native coverage. This file tracks that order.
    `tensorplay.distributed` as the `mccl` backend.
 4. **Graph capture.** Keep the allocator hooks already present and add
    capture begin/end/invoke entry points mirroring the MLU backend.
-5. **Indexing and comparison kernels.** `gather`, `scatter`,
-   `scatter_reduce`, `index_select`, `masked_select`, `where`, comparisons and
-   logical ops, all with broadcasting.
+5. **Indexing and selection kernels.** `gather`, `scatter`, `scatter_reduce`,
+   `index_select`, `masked_select`, `where`, `take` and `put`, all with
+   broadcasting and dtype-preserving index handling.
 6. **Performance work.** Vectorized (`float4`/half2) elementwise kernels,
    multi-block reductions for very large tensors, and a tuned strided copy for
    transposes.

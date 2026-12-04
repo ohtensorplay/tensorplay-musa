@@ -234,6 +234,59 @@ def test_softmax_and_log_softmax(dtype, dim):
     close(tp.log_softmax(da, dim=dim), tp.log_softmax(a, dim=dim), dtype, scale=8.0)
 
 
+# -- comparisons and logical operators ---------------------------------------
+
+CMP_OPS = [tp.eq, tp.ne, tp.lt, tp.le, tp.gt, tp.ge]
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_comparisons_with_broadcasting(dtype):
+    a = (rand(6, 1, 5, dtype=dtype) * 2).to(dtype)
+    b = (rand(1, 4, 5, dtype=dtype) * 2).to(dtype)
+    da, db = a.to("musa"), b.to("musa")
+    for op in CMP_OPS:
+        got, want = op(da, db), op(a, b)
+        assert got.dtype == tp.bool
+        assert tuple(got.shape) == tuple(want.shape)
+        assert tp.equal(got.cpu(), want)
+
+
+@pytest.mark.parametrize("dtype", DTYPES + [tp.int64, tp.int32])
+def test_comparisons_with_scalars(dtype):
+    if dtype in (tp.int64, tp.int32):
+        a = tp.arange(21, dtype=dtype) - 10
+    else:
+        a = (rand(21, dtype=dtype) * 4 - 2).to(dtype)
+    da = a.to("musa")
+    for scalar in (0.5, 3, -2.5):
+        for op in CMP_OPS:
+            got, want = op(da, scalar), op(a, scalar)
+            assert got.dtype == tp.bool
+            assert tp.equal(got.cpu(), want), (op, scalar, dtype)
+
+
+def test_comparison_keeps_int64_precision():
+    a = tp.tensor([2**40 + 1, 2**40 + 2, -(2**40) - 3], dtype=tp.int64)
+    da = a.to("musa")
+    assert tp.equal((da == 2**40 + 1).cpu(), a == 2**40 + 1)
+    assert tp.equal((da < 2**40 + 2).cpu(), a < 2**40 + 2)
+    assert tp.equal((da >= -(2**40) - 2).cpu(), a >= -(2**40) - 2)
+
+
+@pytest.mark.parametrize("dtype", DTYPES + [tp.bool])
+def test_logical_ops(dtype):
+    if dtype == tp.bool:
+        a = tp.tensor([[True, False, True], [False, False, True]])
+        b = tp.tensor([[True, True, False], [False, True, True]])
+    else:
+        a = (rand(3, 1, 4, dtype=dtype) > 0).to(dtype)
+        b = (rand(1, 5, 4, dtype=dtype) > 0).to(dtype)
+    da, db = a.to("musa"), b.to("musa")
+    for op in (tp.logical_and, tp.logical_or, tp.logical_xor):
+        assert tp.equal(op(da, db).cpu(), op(a, b))
+    assert tp.equal(tp.logical_not(da).cpu(), tp.logical_not(a))
+
+
 # -- autograd and end to end -------------------------------------------------
 
 @pytest.mark.parametrize("dtype", DTYPES)

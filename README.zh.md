@@ -36,8 +36,9 @@ print(y.item())
 | 卷积 | `conv1d/2d/3d`、`conv_transpose1d/2d/3d` 及其反向 | muDNN 描述符与算法 |
 | 池化 | `max_pool1d/2d/3d`、`avg_pool1d/2d/3d`、自适应形式及反向 | 设备窗口内核 |
 | 归一化 | `batch_norm`、`layer_norm`、`group_norm`、`instance_norm` 及其反向、运行统计量 | 由设备端逐元素与归约内核组合 |
+| 比较 | `eq`、`ne`、`lt`、`le`、`gt`、`ge` 的张量与标量形式、`logical_and/or/xor/not` | 支持广播的设备端比较内核 |
 
-其余算子——索引、比较等——由 TensorPlay 的通用主机回退
+其余算子——索引、选择等——由 TensorPlay 的通用主机回退
 执行：输入拷到主机、运行 CPU 内核、结果拷回设备。结果正确但速度慢；后续用
 muDNN 与 muBLASLt 逐步替换。
 

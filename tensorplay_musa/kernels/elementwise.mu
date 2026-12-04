@@ -1,5 +1,7 @@
 // Elementwise unary math, binary arithmetic and the scalar affine transform.
 
+#include <type_traits>
+
 #include "device.h"
 
 namespace tpm {
@@ -107,6 +109,102 @@ __global__ void binary_kernel(Geo g, void* dst, const void* a, const void* b, in
     }
 }
 
+// Ordering and equality on the operand's own values: integers compare at
+// their width, the floating widths compare in their own precision.  A NaN is
+// unequal to everything and ordered against nothing, which the comparisons
+// below leave to the hardware's own rules.
+template <typename T>
+__device__ __forceinline__ bool compare_value(int op, T a, T b) {
+    if constexpr (std::is_integral_v<T>) {
+        switch (op) {
+            case CMP_EQ: return a == b;
+            case CMP_NE: return a != b;
+            case CMP_LT: return a < b;
+            case CMP_LE: return a <= b;
+            case CMP_GT: return a > b;
+            case CMP_GE: return a >= b;
+            default: return false;
+        }
+    } else {
+        const auto fa = Scalar<T>::to_float(a);
+        const auto fb = Scalar<T>::to_float(b);
+        switch (op) {
+            case CMP_EQ: return fa == fb;
+            case CMP_NE: return fa != fb;
+            case CMP_LT: return fa < fb;
+            case CMP_LE: return fa <= fb;
+            case CMP_GT: return fa > fb;
+            case CMP_GE: return fa >= fb;
+            default: return false;
+        }
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ bool logical_truth(T v) {
+    if constexpr (std::is_integral_v<T>) return v != 0;
+    else return Scalar<T>::to_float(v) != 0;
+}
+
+template <typename T>
+__global__ void logical_kernel(void* dst, const void* a, const void* b, int op, Geo g) {
+    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    const T* lhs = static_cast<const T*>(a);
+    const T* rhs = static_cast<const T*>(b);
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < g.n;
+         i += step) {
+        const int64_t ai = geo_offset(g, i, g.a_stride);
+        const int64_t bi = geo_offset(g, i, g.b_stride);
+        const int64_t ci = geo_offset(g, i, g.c_stride);
+        const bool x = logical_truth<T>(lhs[ai]);
+        const bool y = logical_truth<T>(rhs[bi]);
+        bool r = false;
+        switch (op) {
+            case LOG_AND: r = x && y; break;
+            case LOG_OR: r = x || y; break;
+            case LOG_XOR: r = x != y; break;
+            default: break;
+        }
+        out[ci] = r ? 1 : 0;
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ T compare_constant(double value, int64_t ivalue) {
+    if constexpr (std::is_same_v<T, double>) return value;
+    else if constexpr (std::is_integral_v<T>) return static_cast<T>(ivalue);
+    else return Scalar<T>::from(static_cast<float>(value));
+}
+
+template <typename T>
+__global__ void compare_kernel(void* dst, const void* a, const void* b, int op, Geo g) {
+    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    const T* lhs = static_cast<const T*>(a);
+    const T* rhs = static_cast<const T*>(b);
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < g.n;
+         i += step) {
+        const int64_t ai = geo_offset(g, i, g.a_stride);
+        const int64_t bi = geo_offset(g, i, g.b_stride);
+        const int64_t ci = geo_offset(g, i, g.c_stride);
+        out[ci] = compare_value<T>(op, lhs[ai], rhs[bi]) ? 1 : 0;
+    }
+}
+
+template <typename T>
+__global__ void compare_scalar_kernel(void* dst, const void* src, int op, double value,
+                                      int64_t ivalue, int64_t n) {
+    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    const T* in = static_cast<const T*>(src);
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    const T rhs = compare_constant<T>(value, ivalue);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += step) {
+        out[i] = compare_value<T>(op, in[i], rhs) ? 1 : 0;
+    }
+}
+
 template <typename T>
 __global__ void affine_kernel(void* dst, const void* src, double alpha, double beta, int64_t n) {
     const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
@@ -184,6 +282,92 @@ extern "C" int tp_musa_binary(void* dst, const void* a, const void* b, int dtype
         TP_BINARY_CASE(I16, int16_t)
         TP_BINARY_CASE(I8, int8_t)
         TP_BINARY_CASE(U8, uint8_t)
+        default: return 1;
+    }
+    return static_cast<int>(musaGetLastError());
+}
+
+#define TP_COMPARE_CASE(name, type)                                           \
+    case name:                                                                 \
+        compare_kernel<type><<<grid, block, 0, s>>>(dst, a, b, op, g);        \
+        break;
+
+extern "C" int tp_musa_compare(void* dst, const void* a, const void* b, int dtype, int op,
+                               Geo g, musaStream_t s) {
+    if (g.n == 0) return 0;
+    const int block = 256;
+    const int grid = static_cast<int>((g.n + block - 1) / block < 4096
+                                          ? (g.n + block - 1) / block
+                                          : 4096);
+    switch (dtype) {
+        TP_COMPARE_CASE(F32, float)
+        TP_COMPARE_CASE(F64, double)
+        TP_COMPARE_CASE(F16, __half)
+        TP_COMPARE_CASE(BF16, __mt_bfloat16)
+        TP_COMPARE_CASE(I32, int32_t)
+        TP_COMPARE_CASE(I64, int64_t)
+        TP_COMPARE_CASE(I16, int16_t)
+        TP_COMPARE_CASE(I8, int8_t)
+        TP_COMPARE_CASE(U8, uint8_t)
+        TP_COMPARE_CASE(BOOL, bool)
+        default: return 1;
+    }
+    return static_cast<int>(musaGetLastError());
+}
+
+#define TP_LOGICAL_CASE(name, type)                                           \
+    case name:                                                                 \
+        logical_kernel<type><<<grid, block, 0, s>>>(dst, a, b, op, g);        \
+        break;
+
+extern "C" int tp_musa_logical(void* dst, const void* a, const void* b, int dtype, int op,
+                               Geo g, musaStream_t s) {
+    if (g.n == 0) return 0;
+    const int block = 256;
+    const int grid = static_cast<int>((g.n + block - 1) / block < 4096
+                                          ? (g.n + block - 1) / block
+                                          : 4096);
+    switch (dtype) {
+        TP_LOGICAL_CASE(F32, float)
+        TP_LOGICAL_CASE(F64, double)
+        TP_LOGICAL_CASE(F16, __half)
+        TP_LOGICAL_CASE(BF16, __mt_bfloat16)
+        TP_LOGICAL_CASE(I32, int32_t)
+        TP_LOGICAL_CASE(I64, int64_t)
+        TP_LOGICAL_CASE(I16, int16_t)
+        TP_LOGICAL_CASE(I8, int8_t)
+        TP_LOGICAL_CASE(U8, uint8_t)
+        TP_LOGICAL_CASE(BOOL, bool)
+        default: return 1;
+    }
+    return static_cast<int>(musaGetLastError());
+}
+
+#define TP_COMPARE_SCALAR_CASE(name, type)                                    \
+    case name:                                                                 \
+        compare_scalar_kernel<type><<<grid, block, 0, s>>>(dst, src, op, value, \
+                                                          ivalue, n);          \
+        break;
+
+extern "C" int tp_musa_compare_scalar(void* dst, const void* src, int dtype, int op,
+                                      double value, int64_t ivalue, int64_t n,
+                                      musaStream_t s) {
+    if (n == 0) return 0;
+    const int block = 256;
+    const int grid = static_cast<int>((n + block - 1) / block < 4096
+                                          ? (n + block - 1) / block
+                                          : 4096);
+    switch (dtype) {
+        TP_COMPARE_SCALAR_CASE(F32, float)
+        TP_COMPARE_SCALAR_CASE(F64, double)
+        TP_COMPARE_SCALAR_CASE(F16, __half)
+        TP_COMPARE_SCALAR_CASE(BF16, __mt_bfloat16)
+        TP_COMPARE_SCALAR_CASE(I32, int32_t)
+        TP_COMPARE_SCALAR_CASE(I64, int64_t)
+        TP_COMPARE_SCALAR_CASE(I16, int16_t)
+        TP_COMPARE_SCALAR_CASE(I8, int8_t)
+        TP_COMPARE_SCALAR_CASE(U8, uint8_t)
+        TP_COMPARE_SCALAR_CASE(BOOL, bool)
         default: return 1;
     }
     return static_cast<int>(musaGetLastError());
