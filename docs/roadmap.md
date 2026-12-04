@@ -16,6 +16,9 @@ need, then widens native coverage. This file tracks that order.
 - Reductions (`sum`, `mean`, `amax`, `amin`) and softmax.
 - muBLAS matrix products (`mm`, `bmm`, `matmul`, `addmm`, `linear`).
 - Host fallback registration for every remaining operator.
+- Profiler integration: per-operation device time from stream events, and
+  kernel/copy/fill tracing through MUPTI, each kernel joined to the operation
+  that launched it.
 
 ## Next
 

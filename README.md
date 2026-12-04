@@ -95,6 +95,23 @@ synchronization because all work is ordered on one stream per device; when the
 driver runs out of memory the cache is returned and the allocation is retried
 once. Peak and current bytes are reported through `tp.musa.memory_stats()`.
 
+## Profiling
+
+`tensorplay.profiler` reports device time for every operation dispatched to
+MUSA. With an activity collector available the session traces kernels, copies
+and fills through MUPTI and joins each record to the operation that launched
+it; otherwise, or with `gpu_timing=True`, per-operation time comes from events
+recorded on the device stream:
+
+```python
+from tensorplay.profiler import ProfilerActivity, profile
+
+with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1]) as prof:
+    y = (x @ w).relu()
+print(prof.key_averages().table(sort_by="device_time_total"))
+print(prof.device_kernels().table())  # what the card actually ran
+```
+
 ## Build layout
 
 ```
@@ -103,7 +120,7 @@ tensorplay_musa/
   _build.py          mixed g++/mcc JIT build with per-source caching
   runtime.py         tp.musa device/memory API
   distributed.py     MCCL registration hook
-  csrc/              host C++: allocator, hooks, dispatcher kernels, muBLAS
+  csrc/              host C++: allocator, hooks, kernels, muBLAS, profiler
   kernels/           device .mu translation units
 ```
 

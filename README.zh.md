@@ -80,6 +80,21 @@ tp.musa.empty_cache()
 工作都排在同一个流上，因此空闲块无需同步即可复用；驱动内存不足时先归还缓存再
 重试一次。当前与峰值占用可通过 `tp.musa.memory_stats()` 查询。
 
+## Profiling
+
+`tensorplay.profiler` 会为派发到 MUSA 的每个算子报告设备时间。活动采集器可用时，
+会话通过 MUPTI 追踪 kernel、拷贝与填充，并把每条记录关联到发起它的算子；采集器
+不可用或显式设置 `gpu_timing=True` 时，设备时间来自记录在设备流上的事件：
+
+```python
+from tensorplay.profiler import ProfilerActivity, profile
+
+with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1]) as prof:
+    y = (x @ w).relu()
+print(prof.key_averages().table(sort_by="device_time_total"))
+print(prof.device_kernels().table())  # 显卡实际执行的 kernel
+```
+
 ## 状态
 
 上述原生覆盖已在 MTT S4000 上实现并验证。以下仍刻意走主机回退，是下一阶段目标：
