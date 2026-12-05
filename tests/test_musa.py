@@ -585,6 +585,24 @@ def test_index_fill(dtype):
         tp.index_fill(base, 0, tp.tensor([1], dtype=tp.int64), tensor_value))
 
 
+def test_take():
+    for dtype in DTYPES + [tp.int64]:
+        if dtype == tp.int64:
+            base = tp.arange(24, dtype=tp.int64).reshape(4, 6)
+        else:
+            base = rand(4, 6, dtype=dtype)
+        index = tp.tensor([0, -1, 5, 2], dtype=tp.int64)
+        got = tp.take(base.to("musa"), index.to("musa"))
+        want = tp.take(base, index)
+        assert got.dtype == base.dtype
+        assert tuple(got.shape) == tuple(want.shape)
+        assert tp.equal(got.cpu(), want)
+
+    base = rand(3, 4)
+    index = tp.tensor([[0, 1], [2, 3]], dtype=tp.int64)
+    assert tp.equal(tp.take(base.to("musa"), index.to("musa")).cpu(), tp.take(base, index))
+
+
 def test_index_put_and_embedding():
     base = rand(12)
     index = tp.tensor([2, 5, 11, 0], dtype=tp.int64)

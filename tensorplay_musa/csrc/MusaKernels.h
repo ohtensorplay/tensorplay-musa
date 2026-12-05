@@ -133,7 +133,7 @@ int tp_musa_logical(void* dst, const void* a, const void* b, int dtype, int op, 
 int tp_musa_where(void* dst, const void* cond, const void* a, const void* b, int dtype, Geo g,
                   musaStream_t s);
 int tp_musa_index_select(void* dst, const void* src, const void* index, int dtype,
-                         int idx_dtype, int dim, Geo g, musaStream_t s);
+                         int idx_dtype, int dim, int64_t wrap, Geo g, musaStream_t s);
 int tp_musa_gather(void* dst, const void* src, const void* index, int dtype, int idx_dtype,
                    int dim, Geo g, musaStream_t s);
 int tp_musa_masked_count(const void* mask, Geo g, void* counts, void* offsets, void* total,

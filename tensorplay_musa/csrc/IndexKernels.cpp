@@ -68,7 +68,7 @@ Tensor index_select_kernel(const Tensor& self, int64_t dim, const Tensor& index)
     {
         DeviceGuard guard(index_device);
         check_launch(tp_musa_index_select(out.data_ptr(), source.data_ptr(), picks.data_ptr(),
-                                          *code, *index_code, static_cast<int>(*axis), g,
+                                          *code, *index_code, static_cast<int>(*axis), 0, g,
                                           stream(index_device)),
                      "index_select");
     }
@@ -488,10 +488,46 @@ Tensor& index_fill_tensor_inplace_kernel(Tensor& self, int64_t dim, const Tensor
         self, dim, index, value);
 }
 
+Tensor take_kernel(const Tensor& self, const Tensor& index) {
+    if (!index_device_ok(self) || !index_device_ok(index) ||
+        index_of(self.device()) != index_of(index.device()) || !index_dtype_ok(index.dtype())) {
+        return cpu_fallback::Kernel<"take", sig::take>::call(self, index);
+    }
+    const auto code = dtype_code(self.dtype());
+    const auto index_code = dtype_code(index.dtype());
+    if (!code || !index_code) {
+        return cpu_fallback::Kernel<"take", sig::take>::call(self, index);
+    }
+
+    const int index_device = index_of(self.device());
+    const Tensor flat = self.reshape({self.numel()});
+    const Tensor source = contiguous_on_device(flat);
+    const Tensor picks = contiguous_on_device(index);
+    Tensor out = empty_on({index.numel()}, self.dtype(), index_device);
+    if (out.numel() == 0) return out;
+
+    std::vector<int64_t> out_shape = index.sizes().vec();
+    Geo g;
+    g.nd = 1;
+    g.n = out.numel();
+    g.sizes[0] = out.numel();
+    g.a_stride[0] = 1;
+    g.c_stride[0] = 1;
+    {
+        DeviceGuard guard(index_device);
+        check_launch(tp_musa_index_select(out.data_ptr(), source.data_ptr(), picks.data_ptr(),
+                                          *code, *index_code, 0,
+                                          static_cast<int>(self.numel()), g, stream(index_device)),
+                     "take");
+    }
+    return out.reshape(out_shape);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSAIndexKernels) {
     m.impl("index_select", static_cast<sig::index_select*>(&index_select_kernel));
+    m.impl("take", static_cast<sig::take*>(&take_kernel));
     m.impl("gather", static_cast<sig::gather*>(&gather_kernel));
     m.impl("masked_select", static_cast<sig::masked_select*>(&masked_select_kernel));
     m.impl("masked_scatter", static_cast<sig::masked_scatter*>(&masked_scatter_kernel));

@@ -170,7 +170,7 @@ __device__ __forceinline__ int64_t pick_index(const void* index, int idx_dtype, 
 
 template <typename T>
 __global__ void index_select_kernel(void* dst, const void* src, const void* index,
-                                    int idx_dtype, int dim, Geo g) {
+                                    int idx_dtype, int dim, int64_t wrap, Geo g) {
     const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
     const T* in = static_cast<const T*>(src);
     T* out = static_cast<T*>(dst);
@@ -182,7 +182,10 @@ __global__ void index_select_kernel(void* dst, const void* src, const void* inde
             const int64_t size = g.sizes[d];
             int64_t coord = size == 0 ? 0 : remainder % size;
             remainder = size == 0 ? 0 : remainder / size;
-            if (d == dim) coord = pick_index(index, idx_dtype, coord);
+            if (d == dim) {
+                coord = pick_index(index, idx_dtype, coord);
+                if (wrap > 0 && coord < 0) coord += wrap;
+            }
             offset += coord * g.a_stride[d];
         }
         out[i] = in[offset];
@@ -392,11 +395,11 @@ extern "C" int tp_musa_compare(void* dst, const void* a, const void* b, int dtyp
 #define TP_INDEX_SELECT_CASE(name, type)                                      \
     case name:                                                                \
         index_select_kernel<type><<<grid, block, 0, s>>>(                     \
-            dst, src, index, idx_dtype, dim, g);                              \
+            dst, src, index, idx_dtype, dim, wrap, g);                        \
         break;
 
 extern "C" int tp_musa_index_select(void* dst, const void* src, const void* index, int dtype,
-                                    int idx_dtype, int dim, Geo g, musaStream_t s) {
+                                    int idx_dtype, int dim, int64_t wrap, Geo g, musaStream_t s) {
     if (g.n == 0) return 0;
     const int block = 256;
     const int grid = static_cast<int>((g.n + block - 1) / block < 4096
