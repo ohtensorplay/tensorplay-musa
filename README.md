@@ -1,145 +1,101 @@
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/lexing-2026/TensorPlay/main/docs/images/tensorplay-lockup-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/lexing-2026/TensorPlay/main/docs/images/tensorplay-lockup.png">
+    <img src="https://raw.githubusercontent.com/lexing-2026/TensorPlay/main/docs/images/tensorplay-lockup.png" alt="TensorPlay" width="420">
+  </picture>
+</h1>
+
 <p align="center">
-  <img src="docs/musa.png" alt="MUSA" width="300">
+  Moore Threads <b>MUSA</b> device backend for <a href="https://github.com/lexing-2026/TensorPlay">TensorPlay</a>
 </p>
 
-# TensorPlay MUSA backend
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License"></a>
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-blue" alt="Python"></a>
+</p>
 
-A Moore Threads **MUSA** device backend for [TensorPlay](https://github.com/lexing-2026/TensorPlay).
-It plugs into TensorPlay's out-of-tree private-use device slot and gives MUSA
-GPUs (MTT S80/S4000 and later) a native memory allocator, native elementwise
-and reduction kernels, muBLAS matrix products and a host fallback for every
-operator that does not have a device kernel yet. The backend builds on the MUSA
-SDK's muBLAS for matrix products, muDNN for neural-network layers and MCCL for
-distributed collectives.
+<p align="center"><a href="./README.md"><strong>English</strong></a> · <a href="./README.zh.md">中文</a></p>
+
+---
+
+An out-of-tree backend that runs TensorPlay on Moore Threads MUSA GPUs (MTT
+S80/S4000 and later) through the MUSA SDK: muBLAS for matrix products, muDNN for
+neural-network layers and MCCL for distributed collectives.  It fills
+TensorPlay's `PrivateUse1` slot and names the device `"musa"`; the backend
+contract is documented in [Adding a device backend].
 
 ```python
 import tensorplay as tp
 import tensorplay_musa
 
-x = tp.randn(4096, 4096, device="musa")
+x = tp.randn(64, 64, device="musa")
 y = (x @ x.t()).relu().sum()
 print(y.item())
 ```
 
-## What runs natively
-
-| Area | Operators | Engine |
-| --- | --- | --- |
-| Allocation | `empty`, `empty_like`, `zeros_like`, `ones_like`, `full_like` | caching allocator on `musaMalloc` |
-| Copies | `copy_`, `clone`, `contiguous`, `item` | `musaMemcpyAsync` + strided kernels |
-| Fills | `fill_`, `zero_` | device fill kernel |
-| Casts | `to`/`float`/`half`/`bfloat16`/integer/bool conversions | device cast kernels |
-| Unary | `neg`, `abs`, `exp`, `log`, `sqrt`, `rsqrt`, `sin`, `cos`, `tanh`, `sigmoid`, `relu`, `relu_`, `relu6`, `silu`, `gelu`, `hardswish`, `hardsigmoid`, `leaky_relu`, `hardtanh`, `elu`, `selu`, `mish`, `softplus`, `sign`, `square` | device kernels |
-| Binary | `add`, `sub`, `mul`, `div`, `maximum`, `minimum` and in-place forms | device kernels with broadcasting |
-| Scalar | `add.Scalar`, `sub.Scalar`, `rsub.Scalar`, `mul.Scalar`, `div.Scalar` and in-place forms | fused affine kernel |
-| Reductions | `sum`, `mean`, `amax`, `amin` | device reductions (block tree) |
-| Softmax | `softmax`, `log_softmax`, `_softmax`, `_log_softmax` | device row softmax |
-| Matrix products | `mm`, `bmm`, `matmul`, `addmm`, `linear` | muBLAS (`mublasGemmEx`) |
-| Convolutions | `conv1d/2d/3d`, `conv_transpose1d/2d/3d`, their gradients | muDNN descriptors and algorithms |
-| Pooling | `max_pool1d/2d/3d`, `avg_pool1d/2d/3d`, adaptive forms, gradients | device window kernels |
-| Normalization | `batch_norm`, `layer_norm`, `group_norm`, `instance_norm`, their gradients, running statistics | composed from device elementwise and reduction kernels |
-| Comparisons | `eq`, `ne`, `lt`, `le`, `gt`, `ge` tensor and scalar forms, `logical_and/or/xor/not` | device comparison kernels with broadcasting |
-| Indexing | `index_select`, `take`, `gather`, `masked_select`, `masked_scatter`, `where`, `scatter`, `scatter_add`, `scatter_reduce` sums, `index_add`, `index_copy`, `index_fill`, `put`, `index_put` | device kernels with broadcasting, atomic accumulation and deterministic block scans |
-
-Everything else — advanced scatters, their
-backwards, and so on — is served by TensorPlay's generic host fallback: inputs
-move to the host, the CPU kernel runs, and the result moves back. That is
-correct but slow; the plan is to replace the fallback piecewise with muDNN and
-muBLASLt kernels.
-
 ## Install
 
-The backend builds itself against the installed MUSA SDK the first time it is
-loaded, so a source checkout is enough:
+Needs TensorPlay, the MUSA SDK (>= 5.2, under `MUSA_HOME`, default
+`/usr/local/musa`), a host C++ compiler and `mcc`.
 
 ```bash
-git clone https://github.com/ohtensorplay/tensorplay-musa
-cd tensorplay-musa
-pip install -e .
+pip install tensorplay
+pip install .
 ```
 
-Requirements:
+The native sources compile against the installed SDK on first import and are
+cached under `~/.cache/tensorplay_extensions`.  `TP_MUSA_ARCH`, `MAX_JOBS` and
+`TP_MUSA_MCC` tune the build.
 
-- TensorPlay `>= 1.4` (`import tensorplay` must work);
-- MUSA SDK `>= 5.2` under `$MUSA_HOME` (default `/usr/local/musa`);
-- a host C++ compiler and `mcc`.
+## Supported operations
 
-The first `import tensorplay_musa` compiles the host translation units with the
-system compiler and the device translation units with `mcc`, then links a
-shared library into `~/.cache/tensorplay_extensions`. By default the device
-translation units carry a fat image for every architecture `mcc` supports and
-the runtime picks the one matching the card; set `TP_MUSA_ARCH` (for example
-`mp_22`) to build a single image for a known fleet. `MAX_JOBS` bounds the
-parallel compile and `TP_MUSA_MCC` points at a specific `mcc`.
+Native: allocation and memory, copies/casts/fills, unary/binary/scalar
+elementwise, reductions and softmax, matrix products over muBLAS, convolutions
+over muDNN, pooling, normalization, comparisons, indexing, and the `mccl`
+collectives.  Everything else, and any dtype the kernels do not cover, runs
+through TensorPlay's host fallback.
 
-## Device management
+## Distributed
 
-```python
-import tensorplay as tp
-import tensorplay_musa
+`dist.init_process_group("mccl")` runs the collectives (`all_reduce`,
+`broadcast`, `reduce`, `all_gather`, `reduce_scatter`, `all_to_all`,
+`send`/`recv`, `barrier`) over MCCL on MUSA tensors.  Launch one process per
+card with the usual `RANK` / `WORLD_SIZE` / `MASTER_ADDR` / `MASTER_PORT`
+variables.
 
-tp.musa.is_available()
-tp.musa.device_count()
-tp.musa.set_device(0)
-tp.musa.synchronize()
+## Performance
 
-tp.musa.memory_allocated()
-tp.musa.memory_reserved()
-tp.musa.empty_cache()
-tp.musa.reset_peak_memory_stats()
-```
+Measured on an MTT S4000 with the scripts in `benchmarks/` (one batch of
+operations drained per case, so the numbers are real device time):
 
-`tp.device("musa:0")`, `tensor.to("musa")`, and `tensor.musa()` (generated by
-`generate_methods_for_privateuse1_backend`) are available after `load()`.
+| Case | Throughput |
+| --- | ---: |
+| matmul 2048³ fp32 | 13.7 TFLOP/s |
+| conv2d 8×64×56² fp32 | 9.5 TFLOP/s |
+| sum 16M fp32 | 334 GB/s |
+| softmax 16M fp32 | 249 GB/s |
 
-## Memory
-
-The allocator caches freed blocks per device and rounds sizes to 512 B below
-1 MiB and 2 MiB above it. Freed blocks are reused without a device
-synchronization because all work is ordered on one stream per device; when the
-driver runs out of memory the cache is returned and the allocation is retried
-once. Peak and current bytes are reported through `tp.musa.memory_stats()`.
+The contiguous unary and scalar-affine kernels are vectorized (128-bit float32,
+32-bit float16 accesses); an A/B against a scalar build moves the affine path
+from 280 to 428 GB/s (float32) and 138 to 330 GB/s (float16).
 
 ## Profiling
 
-`tensorplay.profiler` reports device time for every operation dispatched to
-MUSA. With an activity collector available the session traces kernels, copies
-and fills through MUPTI and joins each record to the operation that launched
-it; otherwise, or with `gpu_timing=True`, per-operation time comes from events
-recorded on the device stream:
+`tensorplay.profiler` reports per-operation device time and joins kernel
+records to the operation that launched them.
 
-```python
-from tensorplay.profiler import ProfilerActivity, profile
+## Development
 
-with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1]) as prof:
-    y = (x @ w).relu()
-print(prof.key_averages().table(sort_by="device_time_total"))
-print(prof.device_kernels().table())  # what the card actually ran
+```bash
+pip install pytest
+pytest tests
 ```
-
-## Build layout
-
-```
-tensorplay_musa/
-  __init__.py        loads the extension, names the device "musa"
-  _build.py          mixed g++/mcc JIT build with per-source caching
-  runtime.py         tp.musa device/memory API
-  graph.py           Graph capture/replay wrapper
-  distributed.py     MCCL process group and registration
-  csrc/              host C++: allocator, hooks, kernels, muBLAS, profiler,
-                     graph capture, MCCL
-  kernels/           device .mu translation units
-```
-
-## Status
-
-The native coverage above is implemented and tested on an MTT S4000, including
-graph capture, MCCL collectives and vectorized elementwise kernels.  The
-remaining performance milestones are multi-block reductions for very large
-tensors and a tuned strided copy for transposes; muBLASLt heuristic selection
-is int8-only in the reference, so the float GEMM path already matches. See
-[`docs/roadmap.md`](docs/roadmap.md).
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+[Apache License 2.0](LICENSE).  Moore Threads and MUSA are trademarks of Moore
+Threads Technology Co., Ltd.; this project is not affiliated with or endorsed
+by Moore Threads.
+
+[Adding a device backend]: https://github.com/lexing-2026/TensorPlay/blob/main/docs/source/notes/backends.md

@@ -1,7 +1,8 @@
 """Throughput benchmark over the major native compute paths.
 
-``torch_musa`` is not installed on the test host, so instead of a head-to-head
-this reports the absolute throughput the backend reaches on an MTT S4000:
+A head-to-head against another MUSA framework needs that framework installed;
+this instead reports the absolute throughput the backend reaches on an MTT
+S4000:
 matmul and convolution in GFLOP/s, and the memory-bound reduction / softmax in
 effective GB/s.  Each case enqueues a batch and drains the stream once, so the
 numbers are real device time regardless of the backend's lazy execution and
