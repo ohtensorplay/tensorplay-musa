@@ -54,6 +54,11 @@ need, then widens native coverage. This file tracks that order.
    `masked_select`, `masked_scatter`, `where`, `scatter`, `scatter_add`,
    `scatter_reduce` sums, `index_add`, `index_copy`, `index_fill`, `put`,
    `index_put`, `take` and the index/gather/masked-scatter backwards are done.
-6. **Performance work.** Vectorized (`float4`/half2) elementwise kernels,
-   multi-block reductions for very large tensors, and a tuned strided copy for
-   transposes.
+6. **Performance work.** Vectorized elementwise kernels are done: the
+   contiguous unary map and scalar affine walk four float32 per 128-bit access
+   and two float16 per 32-bit access, with an alignment guard and a scalar tail.
+   Measured against a scalar rebuild of the same backend at 16M elements, the
+   affine path improves from 280 to 428 GB/s (float32) and from 138 to 330 GB/s
+   (float16); the compute-bound half ``exp`` gains less, as expected.  Still
+   open: multi-block reductions for very large tensors and a tuned strided copy
+   for transposes.

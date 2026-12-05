@@ -83,14 +83,61 @@ __device__ __forceinline__ uint8_t binary_value<uint8_t>(int op, uint8_t a, uint
     return static_cast<uint8_t>(binary_value<int64_t>(op, a, b));
 }
 
+// 4-wide and 2-wide forms of the unary transform.  The math still runs in
+// float per lane; the wide load/store is what the memory path gains.
+__device__ __forceinline__ float4 unary_value4(int op, float4 v, float p0, float p1) {
+    return make_float4(unary_value<float>(op, v.x, p0, p1),
+                       unary_value<float>(op, v.y, p0, p1),
+                       unary_value<float>(op, v.z, p0, p1),
+                       unary_value<float>(op, v.w, p0, p1));
+}
+
+__device__ __forceinline__ __half2 unary_value2(int op, __half2 v, float p0, float p1) {
+    const float2 f = __half22float2(v);
+    return __floats2half2_rn(unary_value<float>(op, f.x, p0, p1),
+                             unary_value<float>(op, f.y, p0, p1));
+}
+
+// Contiguous unary map.  float32 walks four elements per 128-bit access and
+// float16 walks two per 32-bit access; every other dtype and the ragged tail
+// fall through to the scalar body.
 template <typename T>
 __global__ void unary_kernel(void* dst, const void* src, int op, int64_t n, float p0, float p1) {
     const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
     const T* in = static_cast<const T*>(src);
     T* out = static_cast<T*>(dst);
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
-         i += step) {
-        out[i] = unary_value<T>(op, in[i], p0, p1);
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if constexpr (std::is_same_v<T, float>) {
+        const auto base_in = reinterpret_cast<uintptr_t>(in);
+        const auto base_out = reinterpret_cast<uintptr_t>(out);
+        if ((base_in | base_out) % 16 == 0) {
+            const int64_t nv = n >> 2;
+            for (int64_t v = i; v < nv; v += step) {
+                const int64_t base = v << 2;
+                *reinterpret_cast<float4*>(out + base) =
+                    unary_value4(op, *reinterpret_cast<const float4*>(in + base), p0, p1);
+            }
+            for (int64_t j = (nv << 2) + i; j < n; j += step)
+                out[j] = unary_value<float>(op, in[j], p0, p1);
+        } else {
+            for (int64_t j = i; j < n; j += step) out[j] = unary_value<float>(op, in[j], p0, p1);
+        }
+    } else if constexpr (std::is_same_v<T, __half>) {
+        const auto base_in = reinterpret_cast<uintptr_t>(in);
+        const auto base_out = reinterpret_cast<uintptr_t>(out);
+        if ((base_in | base_out) % 4 == 0) {
+            const int64_t nv = n >> 1;
+            for (int64_t v = i; v < nv; v += step) {
+                const int64_t base = v << 1;
+                *reinterpret_cast<__half2*>(out + base) =
+                    unary_value2(op, *reinterpret_cast<const __half2*>(in + base), p0, p1);
+            }
+            if ((n & 1) != 0 && i == 0) out[n - 1] = unary_value<__half>(op, in[n - 1], p0, p1);
+        } else {
+            for (int64_t j = i; j < n; j += step) out[j] = unary_value<__half>(op, in[j], p0, p1);
+        }
+    } else {
+        for (int64_t j = i; j < n; j += step) out[j] = unary_value<T>(op, in[j], p0, p1);
     }
 }
 
@@ -282,14 +329,59 @@ __global__ void compare_scalar_kernel(void* dst, const void* src, int op, double
     }
 }
 
+__device__ __forceinline__ float4 affine_value4(float4 v, float alpha, float beta) {
+    return make_float4(alpha * v.x + beta, alpha * v.y + beta, alpha * v.z + beta,
+                       alpha * v.w + beta);
+}
+
+__device__ __forceinline__ __half2 affine_value2(__half2 v, float alpha, float beta) {
+    const float2 f = __half22float2(v);
+    return __floats2half2_rn(alpha * f.x + beta, alpha * f.y + beta);
+}
+
 template <typename T>
 __global__ void affine_kernel(void* dst, const void* src, double alpha, double beta, int64_t n) {
     const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
     const T* in = static_cast<const T*>(src);
     T* out = static_cast<T*>(dst);
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
-         i += step) {
-        out[i] = Scalar<T>::from(static_cast<float>(alpha * Scalar<T>::to_float(in[i]) + beta));
+    const float a = static_cast<float>(alpha);
+    const float b = static_cast<float>(beta);
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if constexpr (std::is_same_v<T, float>) {
+        const auto base_in = reinterpret_cast<uintptr_t>(in);
+        const auto base_out = reinterpret_cast<uintptr_t>(out);
+        if ((base_in | base_out) % 16 == 0) {
+            const int64_t nv = n >> 2;
+            for (int64_t v = i; v < nv; v += step) {
+                const int64_t base = v << 2;
+                *reinterpret_cast<float4*>(out + base) =
+                    affine_value4(*reinterpret_cast<const float4*>(in + base), a, b);
+            }
+            for (int64_t j = (nv << 2) + i; j < n; j += step)
+                out[j] = static_cast<float>(alpha * in[j] + beta);
+        } else {
+            for (int64_t j = i; j < n; j += step)
+                out[j] = static_cast<float>(alpha * in[j] + beta);
+        }
+    } else if constexpr (std::is_same_v<T, __half>) {
+        const auto base_in = reinterpret_cast<uintptr_t>(in);
+        const auto base_out = reinterpret_cast<uintptr_t>(out);
+        if ((base_in | base_out) % 4 == 0) {
+            const int64_t nv = n >> 1;
+            for (int64_t v = i; v < nv; v += step) {
+                const int64_t base = v << 1;
+                *reinterpret_cast<__half2*>(out + base) =
+                    affine_value2(*reinterpret_cast<const __half2*>(in + base), a, b);
+            }
+            if ((n & 1) != 0 && i == 0)
+                out[n - 1] = Scalar<__half>::from(static_cast<float>(alpha * Scalar<__half>::to_float(in[n - 1]) + beta));
+        } else {
+            for (int64_t j = i; j < n; j += step)
+                out[j] = Scalar<__half>::from(static_cast<float>(alpha * Scalar<__half>::to_float(in[j]) + beta));
+        }
+    } else {
+        for (int64_t j = i; j < n; j += step)
+            out[j] = Scalar<T>::from(static_cast<float>(alpha * Scalar<T>::to_float(in[j]) + beta));
     }
 }
 

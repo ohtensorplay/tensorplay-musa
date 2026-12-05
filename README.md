@@ -134,10 +134,11 @@ tensorplay_musa/
 ## Status
 
 The native coverage above is implemented and tested on an MTT S4000, including
-graph capture and MCCL collectives.  The remaining performance milestone is
-vectorized elementwise kernels and multi-block reductions for very large
-tensors; muBLASLt heuristic selection is int8-only in the reference, so the
-float GEMM path already matches. See [`docs/roadmap.md`](docs/roadmap.md).
+graph capture, MCCL collectives and vectorized elementwise kernels.  The
+remaining performance milestones are multi-block reductions for very large
+tensors and a tuned strided copy for transposes; muBLASLt heuristic selection
+is int8-only in the reference, so the float GEMM path already matches. See
+[`docs/roadmap.md`](docs/roadmap.md).
 
 ## License
 
