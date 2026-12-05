@@ -50,6 +50,7 @@ struct Scatter {
     int64_t inner = 1;
     int64_t self_dim = 0;
     int64_t self_inner = 1;
+    int src_scalar = 0;
 };
 
 // Pooling window geometry, layout-compatible with the device struct in
@@ -143,6 +144,8 @@ int tp_musa_masked_scatter(void* dst, const void* src, const void* mask, int dty
                            const void* offsets, musaStream_t s);
 int tp_musa_scatter(void* dst, const void* src, const void* index, int dtype, int idx_dtype,
                     int add, Scatter sc, musaStream_t s);
+int tp_musa_index_dim(void* dst, const void* src, const void* index, int dtype, int idx_dtype,
+                      int mode, Scatter sc, double f, int64_t iv, musaStream_t s);
 int tp_musa_reduce_all(const void* src, void* dst, void* workspace, int dtype, int acc,
                        int64_t n, int op, musaStream_t s);
 int tp_musa_reduce_dim(const void* src, void* dst, int dtype, int acc, int64_t outer,

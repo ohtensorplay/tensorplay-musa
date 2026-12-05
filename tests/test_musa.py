@@ -518,6 +518,99 @@ def test_scatter_inplace_and_reduce():
           tp.scatter_reduce(b, 1, reduce_index, s, "sum", include_self=True), scale=10.0)
 
 
+# -- dimension-indexed copy / accumulate / fill ------------------------------
+
+
+@pytest.mark.parametrize("dtype", DTYPES + [tp.int64])
+def test_index_add(dtype):
+    if dtype == tp.int64:
+        base = tp.arange(24, dtype=tp.int64).reshape(4, 6)
+        src = tp.arange(12, dtype=tp.int64).reshape(4, 3)
+    else:
+        base = rand(4, 6, dtype=dtype)
+        src = rand(4, 3, dtype=dtype)
+    index = tp.tensor([0, 5, 2], dtype=tp.int64)
+    close(tp.index_add(base.to("musa"), 1, index.to("musa"), src.to("musa")),
+          tp.index_add(base, 1, index, src), scale=10.0)
+
+    base2 = tp.zeros(3, 4).to(dtype)
+    repeated = tp.tensor([1, 1], dtype=tp.int64)
+    loose = tp.arange(6).reshape(3, 2).to(dtype)
+    close(tp.index_add(base2.to("musa"), 1, repeated.to("musa"), loose.to("musa")),
+          tp.index_add(base2, 1, repeated, loose), scale=10.0)
+
+    scalar = tp.tensor(2.5).to(dtype)
+    close(tp.index_add(base.to("musa"), 0, tp.tensor([0, 2], dtype=tp.int64).to("musa"),
+                       scalar.to("musa")),
+          tp.index_add(base, 0, tp.tensor([0, 2], dtype=tp.int64), scalar), scale=10.0)
+
+
+@pytest.mark.parametrize("dtype", DTYPES + [tp.int64])
+def test_index_copy(dtype):
+    if dtype == tp.int64:
+        base = tp.arange(24, dtype=tp.int64).reshape(4, 6)
+        src = tp.arange(12, dtype=tp.int64).reshape(4, 3)
+    else:
+        base = rand(4, 6, dtype=dtype)
+        src = rand(4, 3, dtype=dtype)
+    picks = tp.tensor([0, 5, 2], dtype=tp.int64)
+    got = tp.index_copy(base.to("musa"), 1, picks.to("musa"), src.to("musa"))
+    want = tp.index_copy(base, 1, picks, src)
+    assert got.dtype == base.dtype
+    assert tp.equal(got.cpu(), want)
+
+    row_src = rand(2, 6, dtype=dtype) if dtype != tp.int64 else tp.arange(
+        12, dtype=tp.int64).reshape(2, 6)
+    row_picks = tp.tensor([3, 1], dtype=tp.int64)
+    assert tp.equal(
+        tp.index_copy(base.to("musa"), 0, row_picks.to("musa"), row_src.to("musa")).cpu(),
+        tp.index_copy(base, 0, row_picks, row_src))
+
+
+@pytest.mark.parametrize("dtype", DTYPES + [tp.int64])
+def test_index_fill(dtype):
+    base = rand(4, 6, dtype=dtype) if dtype != tp.int64 else tp.arange(
+        24, dtype=tp.int64).reshape(4, 6)
+    index = tp.tensor([0, -1, 2], dtype=tp.int64)
+    value = -3 if dtype == tp.int64 else -3.0
+    got = tp.index_fill(base.to("musa"), 1, index.to("musa"), value)
+    want = tp.index_fill(base, 1, index, value)
+    assert got.dtype == base.dtype
+    assert tp.equal(got.cpu(), want)
+
+    tensor_value = tp.tensor(9.0).to(dtype)
+    assert tp.equal(
+        tp.index_fill(base.to("musa"), 0, tp.tensor([1], dtype=tp.int64).to("musa"),
+                      tensor_value.to("musa")).cpu(),
+        tp.index_fill(base, 0, tp.tensor([1], dtype=tp.int64), tensor_value))
+
+
+def test_index_put_and_embedding():
+    base = rand(12)
+    index = tp.tensor([2, 5, 11, 0], dtype=tp.int64)
+    src = rand(4)
+    assert tp.equal(tp.put(base.to("musa"), index.to("musa"), src.to("musa"), False).cpu(),
+                    tp.put(base, index, src, False))
+    close(tp.put(base.to("musa"), index.to("musa"), src.to("musa"), True),
+          tp.put(base, index, src, True), scale=10.0)
+
+    a = rand(3, 4)
+    values = rand(2, 4)
+    row = tp.tensor([0, 2], dtype=tp.int64)
+    assert tp.equal(
+        tp.index_put(a.to("musa"), (row.to("musa"),), values.to("musa"), False).cpu(),
+        tp.index_put(a, (row,), values, False))
+
+    emb = tp.nn.Embedding(10, 6)
+    device_emb = tp.nn.Embedding(10, 6)
+    device_emb.load_state_dict(emb.state_dict())
+    device_emb.to("musa")
+    ids = tp.tensor([[1, 2, 3], [4, 5, 1]], dtype=tp.int64)
+    emb(ids).square().mean().backward()
+    device_emb(ids.to("musa")).square().mean().backward()
+    close(device_emb.weight.grad, emb.weight.grad, scale=10.0)
+
+
 # -- autograd and end to end -------------------------------------------------
 
 @pytest.mark.parametrize("dtype", DTYPES)

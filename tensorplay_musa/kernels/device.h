@@ -103,6 +103,7 @@ struct Scatter {
     int64_t inner;
     int64_t self_dim;
     int64_t self_inner;
+    int src_scalar;
 };
 
 __device__ __forceinline__ int64_t geo_offset(const Geo& g, int64_t linear,

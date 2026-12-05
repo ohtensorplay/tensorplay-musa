@@ -316,6 +316,178 @@ Tensor& scatter_add_inplace_kernel(Tensor& self, int64_t dim, const Tensor& inde
                                                                          src);
 }
 
+// Shared geometry for index_add, index_copy and index_fill: the index names
+// slices along ``dim`` and the source repeats the outer and inner extents.
+std::optional<Scatter> dim_index_geometry(const Tensor& self, int64_t dim,
+                                          const Tensor& index, int64_t num_index) {
+    const auto axis = normalize_dim(dim, self.dim());
+    if (!axis || index.dim() == 0) return std::nullopt;
+    Scatter sc;
+    for (int64_t d = 0; d < *axis; ++d) sc.outer *= self.size(d);
+    sc.dim = num_index;
+    for (int64_t d = *axis + 1; d < self.dim(); ++d) {
+        sc.inner *= self.size(d);
+        sc.self_inner *= self.size(d);
+    }
+    sc.n = sc.outer * sc.dim * sc.inner;
+    sc.self_dim = self.size(*axis);
+    return sc;
+}
+
+std::optional<Tensor> dim_index_native(const Tensor& self, int64_t dim, const Tensor& index,
+                                       const Tensor& source, int mode) {
+    if (!index_device_ok(self) || !index_device_ok(index) ||
+        (mode != 2 && !index_device_ok(source)) ||
+        index_of(self.device()) != index_of(index.device()) ||
+        (mode != 2 && index_of(self.device()) != index_of(source.device())) ||
+        index.dtype() != DType::Int64) {
+        return std::nullopt;
+    }
+    const auto code = dtype_code(self.dtype());
+    if (!code) return std::nullopt;
+    if (mode == 1 && !scatter_add_dtype_ok(self.dtype())) return std::nullopt;
+
+    const int64_t num_index = index.numel();
+    const auto geometry = dim_index_geometry(self, dim, index, num_index);
+    if (!geometry) return std::nullopt;
+    Scatter sc = *geometry;
+    const auto axis = normalize_dim(dim, self.dim());
+
+    bool scalar_source = false;
+    if (mode != 2) {
+        scalar_source = source.dim() == 0;
+        if (!scalar_source) {
+            if (source.dim() != self.dim() || source.size(*axis) != num_index) {
+                return std::nullopt;
+            }
+            for (int64_t d = 0; d < self.dim(); ++d) {
+                if (d != *axis && source.size(d) != self.size(d)) return std::nullopt;
+            }
+        }
+    }
+    sc.src_scalar = scalar_source ? 1 : 0;
+
+    const int index_device = index_of(self.device());
+    const Tensor dense = contiguous_on_device(self);
+    Tensor result = empty_on(self.sizes().vec(), self.dtype(), index_device);
+    copy_on_device(result.data_ptr(), dense.data_ptr(),
+                   static_cast<size_t>(result.numel()) * elementSize(self.dtype()), index_device);
+    if (sc.n == 0) return result;
+
+    Tensor values;
+    if (mode != 2) values = to_dtype(contiguous_on_device(source), self.dtype());
+    const Tensor picks = contiguous_on_device(index);
+    const void* src_ptr = mode == 2 ? nullptr : values.data_ptr();
+    {
+        DeviceGuard guard(index_device);
+        check_launch(tp_musa_index_dim(result.data_ptr(), src_ptr, picks.data_ptr(), *code, I64,
+                                       mode, sc, 0.0, 0, stream(index_device)),
+                     mode == 1 ? "index_add" : (mode == 2 ? "index_fill" : "index_copy"));
+    }
+    return result;
+}
+
+Tensor index_add_kernel(const Tensor& self, int64_t dim, const Tensor& index,
+                        const Tensor& source) {
+    if (auto r = dim_index_native(self, dim, index, source, 1)) return *r;
+    return cpu_fallback::Kernel<"index_add", sig::index_add>::call(self, dim, index, source);
+}
+
+Tensor& index_add_inplace_kernel(Tensor& self, int64_t dim, const Tensor& index,
+                                 const Tensor& source) {
+    if (auto r = dim_index_native(self, dim, index, source, 1)) {
+        self.copy_(*r);
+        return self;
+    }
+    return cpu_fallback::Kernel<"index_add_", sig::index_add_>::call(self, dim, index, source);
+}
+
+Tensor index_copy_kernel(const Tensor& self, int64_t dim, const Tensor& index,
+                         const Tensor& source) {
+    if (auto r = dim_index_native(self, dim, index, source, 0)) return *r;
+    return cpu_fallback::Kernel<"index_copy", sig::index_copy>::call(self, dim, index, source);
+}
+
+Tensor& index_copy_inplace_kernel(Tensor& self, int64_t dim, const Tensor& index,
+                                  const Tensor& source) {
+    if (auto r = dim_index_native(self, dim, index, source, 0)) {
+        self.copy_(*r);
+        return self;
+    }
+    return cpu_fallback::Kernel<"index_copy_", sig::index_copy_>::call(self, dim, index,
+                                                                       source);
+}
+
+std::optional<Tensor> index_fill_native(const Tensor& self, int64_t dim, const Tensor& index,
+                                        const Scalar& value) {
+    if (!index_device_ok(self) || !index_device_ok(index) ||
+        index_of(self.device()) != index_of(index.device()) || index.dtype() != DType::Int64) {
+        return std::nullopt;
+    }
+    const auto code = dtype_code(self.dtype());
+    if (!code) return std::nullopt;
+    const int64_t num_index = index.numel();
+    const auto geometry = dim_index_geometry(self, dim, index, num_index);
+    if (!geometry) return std::nullopt;
+
+    const int index_device = index_of(self.device());
+    const Tensor dense = contiguous_on_device(self);
+    Tensor result = empty_on(self.sizes().vec(), self.dtype(), index_device);
+    copy_on_device(result.data_ptr(), dense.data_ptr(),
+                   static_cast<size_t>(result.numel()) * elementSize(self.dtype()), index_device);
+    if (geometry->n == 0) return result;
+
+    const Tensor picks = contiguous_on_device(index);
+    {
+        DeviceGuard guard(index_device);
+        check_launch(tp_musa_index_dim(result.data_ptr(), nullptr, picks.data_ptr(), *code, I64,
+                                       2, *geometry, value.toDouble(), value.to<int64_t>(),
+                                       stream(index_device)),
+                     "index_fill");
+    }
+    return result;
+}
+
+Tensor index_fill_scalar_kernel(const Tensor& self, int64_t dim, const Tensor& index,
+                                const Scalar& value) {
+    if (auto r = index_fill_native(self, dim, index, value)) return *r;
+    return cpu_fallback::Kernel<"index_fill.Scalar", sig::index_fill__Scalar>::call(
+        self, dim, index, value);
+}
+
+Tensor index_fill_tensor_kernel(const Tensor& self, int64_t dim, const Tensor& index,
+                                const Tensor& value) {
+    if (value.dim() != 0) {
+        return cpu_fallback::Kernel<"index_fill.Tensor", sig::index_fill__Tensor>::call(
+            self, dim, index, value);
+    }
+    if (auto r = index_fill_native(self, dim, index, value.item())) return *r;
+    return cpu_fallback::Kernel<"index_fill.Tensor", sig::index_fill__Tensor>::call(
+        self, dim, index, value);
+}
+
+Tensor& index_fill_scalar_inplace_kernel(Tensor& self, int64_t dim, const Tensor& index,
+                                         const Scalar& value) {
+    if (auto r = index_fill_native(self, dim, index, value)) {
+        self.copy_(*r);
+        return self;
+    }
+    return cpu_fallback::Kernel<"index_fill_.Scalar", sig::index_fill___Scalar>::call(
+        self, dim, index, value);
+}
+
+Tensor& index_fill_tensor_inplace_kernel(Tensor& self, int64_t dim, const Tensor& index,
+                                         const Tensor& value) {
+    if (value.dim() == 0) {
+        if (auto r = index_fill_native(self, dim, index, value.item())) {
+            self.copy_(*r);
+            return self;
+        }
+    }
+    return cpu_fallback::Kernel<"index_fill_.Tensor", sig::index_fill___Tensor>::call(
+        self, dim, index, value);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSAIndexKernels) {
@@ -329,6 +501,16 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSAIndexKernels) {
     m.impl("scatter_.value", static_cast<sig::scatter___value*>(&scatter_inplace_value_kernel));
     m.impl("scatter_add", static_cast<sig::scatter_add*>(&scatter_add_kernel));
     m.impl("scatter_add_", static_cast<sig::scatter_add_*>(&scatter_add_inplace_kernel));
+    m.impl("index_add", static_cast<sig::index_add*>(&index_add_kernel));
+    m.impl("index_add_", static_cast<sig::index_add_*>(&index_add_inplace_kernel));
+    m.impl("index_copy", static_cast<sig::index_copy*>(&index_copy_kernel));
+    m.impl("index_copy_", static_cast<sig::index_copy_*>(&index_copy_inplace_kernel));
+    m.impl("index_fill.Tensor", static_cast<sig::index_fill__Tensor*>(&index_fill_tensor_kernel));
+    m.impl("index_fill.Scalar", static_cast<sig::index_fill__Scalar*>(&index_fill_scalar_kernel));
+    m.impl("index_fill_.Tensor",
+           static_cast<sig::index_fill___Tensor*>(&index_fill_tensor_inplace_kernel));
+    m.impl("index_fill_.Scalar",
+           static_cast<sig::index_fill___Scalar*>(&index_fill_scalar_inplace_kernel));
 }
 
 } // namespace musa
