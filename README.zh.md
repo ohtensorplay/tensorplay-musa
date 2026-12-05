@@ -27,7 +27,7 @@ print(y.item())
 | 拷贝 | `copy_`、`clone`、`contiguous`、`item` | `musaMemcpyAsync` 与步长内核 |
 | 填充 | `fill_`、`zero_` | 设备填充内核 |
 | 类型转换 | `to` 及 float/half/bfloat16/整数/bool 互转 | 设备转换内核 |
-| 一元 | `neg`、`abs`、`exp`、`log`、`sqrt`、`rsqrt`、`sin`、`cos`、`tanh`、`sigmoid`、`relu`、`relu_`、`silu`、`gelu`、`sign`、`square` | 设备内核 |
+| 一元 | `neg`、`abs`、`exp`、`log`、`sqrt`、`rsqrt`、`sin`、`cos`、`tanh`、`sigmoid`、`relu`、`relu_`、`relu6`、`silu`、`gelu`、`hardswish`、`hardsigmoid`、`leaky_relu`、`hardtanh`、`elu`、`selu`、`mish`、`softplus`、`sign`、`square` | 设备内核 |
 | 二元 | `add`、`sub`、`mul`、`div`、`maximum`、`minimum` 及原地形式 | 支持广播的设备内核 |
 | 标量 | `add.Scalar`、`sub.Scalar`、`rsub.Scalar`、`mul.Scalar`、`div.Scalar` 及原地形式 | 融合仿射内核 |
 | 归约 | `sum`、`mean`、`amax`、`amin` | 设备归约（块内树形） |
@@ -37,7 +37,7 @@ print(y.item())
 | 池化 | `max_pool1d/2d/3d`、`avg_pool1d/2d/3d`、自适应形式及反向 | 设备窗口内核 |
 | 归一化 | `batch_norm`、`layer_norm`、`group_norm`、`instance_norm` 及其反向、运行统计量 | 由设备端逐元素与归约内核组合 |
 | 比较 | `eq`、`ne`、`lt`、`le`、`gt`、`ge` 的张量与标量形式、`logical_and/or/xor/not` | 支持广播的设备端比较内核 |
-| 索引 | `index_select`、`gather`、`masked_select`、`masked_scatter`、`where`、`scatter`、`scatter_add`、`scatter_reduce` 求和 | 支持广播、原子累加与确定性块扫描的设备端内核 |
+| 索引 | `index_select`、`take`、`gather`、`masked_select`、`masked_scatter`、`where`、`scatter`、`scatter_add`、`scatter_reduce` 求和、`index_add`、`index_copy`、`index_fill`、`put`、`index_put` | 支持广播、原子累加与确定性块扫描的设备端内核 |
 
 其余算子——高级散射及其反向等——由 TensorPlay 的通用主机回退
 执行：输入拷到主机、运行 CPU 内核、结果拷回设备。结果正确但速度慢；后续用
