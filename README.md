@@ -29,7 +29,7 @@ print(y.item())
 | Copies | `copy_`, `clone`, `contiguous`, `item` | `musaMemcpyAsync` + strided kernels |
 | Fills | `fill_`, `zero_` | device fill kernel |
 | Casts | `to`/`float`/`half`/`bfloat16`/integer/bool conversions | device cast kernels |
-| Unary | `neg`, `abs`, `exp`, `log`, `sqrt`, `rsqrt`, `sin`, `cos`, `tanh`, `sigmoid`, `relu`, `relu_`, `silu`, `gelu`, `sign`, `square` | device kernels |
+| Unary | `neg`, `abs`, `exp`, `log`, `sqrt`, `rsqrt`, `sin`, `cos`, `tanh`, `sigmoid`, `relu`, `relu_`, `relu6`, `silu`, `gelu`, `hardswish`, `hardsigmoid`, `leaky_relu`, `hardtanh`, `elu`, `selu`, `mish`, `softplus`, `sign`, `square` | device kernels |
 | Binary | `add`, `sub`, `mul`, `div`, `maximum`, `minimum` and in-place forms | device kernels with broadcasting |
 | Scalar | `add.Scalar`, `sub.Scalar`, `rsub.Scalar`, `mul.Scalar`, `div.Scalar` and in-place forms | fused affine kernel |
 | Reductions | `sum`, `mean`, `amax`, `amin` | device reductions (block tree) |
@@ -39,7 +39,7 @@ print(y.item())
 | Pooling | `max_pool1d/2d/3d`, `avg_pool1d/2d/3d`, adaptive forms, gradients | device window kernels |
 | Normalization | `batch_norm`, `layer_norm`, `group_norm`, `instance_norm`, their gradients, running statistics | composed from device elementwise and reduction kernels |
 | Comparisons | `eq`, `ne`, `lt`, `le`, `gt`, `ge` tensor and scalar forms, `logical_and/or/xor/not` | device comparison kernels with broadcasting |
-| Indexing | `index_select`, `gather`, `masked_select`, `masked_scatter`, `where`, `scatter`, `scatter_add`, `scatter_reduce` sums | device kernels with broadcasting, atomic accumulation and deterministic block scans |
+| Indexing | `index_select`, `take`, `gather`, `masked_select`, `masked_scatter`, `where`, `scatter`, `scatter_add`, `scatter_reduce` sums, `index_add`, `index_copy`, `index_fill`, `put`, `index_put` | device kernels with broadcasting, atomic accumulation and deterministic block scans |
 
 Everything else — advanced scatters, their
 backwards, and so on — is served by TensorPlay's generic host fallback: inputs

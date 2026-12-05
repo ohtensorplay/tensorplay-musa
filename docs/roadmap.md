@@ -36,8 +36,9 @@ need, then widens native coverage. This file tracks that order.
 
 1. **Dedicated normalization and activation kernels.** Fold the composed
    normalization chains into fused device kernels where the launch overhead
-   dominates, and widen activation coverage (`hardswish`, `leaky_relu`,
-   `elu`, `selu`, `mish`, `softplus`) beyond the elementwise forms.
+   dominates.  Activation coverage now spans `relu6`, `hardswish`,
+   `hardsigmoid`, `leaky_relu`, `hardtanh`, `elu`, `selu`, `mish` and
+   `softplus` alongside the elementwise forms.
 2. **muBLASLt for large products.** Heuristic algorithm selection for FP32,
    TF32 and BF16, replacing the fixed muBLAS GEMM for the shapes where the
    fixed algorithm loses.
