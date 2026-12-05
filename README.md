@@ -1,10 +1,8 @@
-<h1 align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/lexing-2026/TensorPlay/main/docs/images/tensorplay-lockup-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/lexing-2026/TensorPlay/main/docs/images/tensorplay-lockup.png">
-    <img src="https://raw.githubusercontent.com/lexing-2026/TensorPlay/main/docs/images/tensorplay-lockup.png" alt="TensorPlay" width="420">
-  </picture>
-</h1>
+<p align="center">
+  <img src="docs/musa.png" alt="MUSA" width="120">
+</p>
+
+<h1 align="center">tensorplay-musa</h1>
 
 <p align="center">
   Moore Threads <b>MUSA</b> device backend for <a href="https://github.com/lexing-2026/TensorPlay">TensorPlay</a>
