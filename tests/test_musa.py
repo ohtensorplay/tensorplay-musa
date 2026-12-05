@@ -603,6 +603,28 @@ def test_take():
     assert tp.equal(tp.take(base.to("musa"), index.to("musa")).cpu(), tp.take(base, index))
 
 
+def test_index_backward_composites():
+    grad = rand(3, 6)
+    index = tp.tensor([0, 2, 4], dtype=tp.int64)
+    assert tp.equal(
+        tp.index_select_backward(grad.to("musa"), (5, 6), 0, index.to("musa")).cpu(),
+        tp.index_select_backward(grad, (5, 6), 0, index))
+
+    mask = tp.tensor([[True, False, True], [False, True, False]])
+    go = rand(2, 3)
+    assert tp.equal(
+        tp.masked_scatter_backward(go.to("musa"), mask.to("musa"), (2, 3)).cpu(),
+        tp.masked_scatter_backward(go, mask, (2, 3)))
+
+    base = rand(4, 5)
+    gather_index = tp.tensor([[0, 1, 2], [3, 4, 0], [1, 2, 3], [4, 0, 1]], dtype=tp.int64)
+    gg = rand(4, 3)
+    assert tp.equal(
+        tp.gather_backward(gg.to("musa"), base.to("musa"), 1, gather_index.to("musa"),
+                           False).cpu(),
+        tp.gather_backward(gg, base, 1, gather_index, False))
+
+
 def test_index_put_and_embedding():
     base = rand(12)
     index = tp.tensor([2, 5, 11, 0], dtype=tp.int64)
