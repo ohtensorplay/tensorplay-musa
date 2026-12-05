@@ -164,7 +164,7 @@ def build(name: str = "tensorplay_musa", verbose: bool = False) -> ctypes.CDLL:
         f"-std=c++20 -O3 -fPIC {arch_flag}-DTP_MUSA=1 {include_flags}"
     )
     link_dirs = " ".join(f"-L{path}" for path in libdirs)
-    link_libs = "-lp10 -lmusart -lmublas -lmublasLt -lmufft -lmudnn"
+    link_libs = "-lp10 -lmusart -lmublas -lmublasLt -lmufft -lmudnn -lmccl"
     link_rpaths = " ".join(f"-Wl,-rpath,{path}" for path in libdirs)
     # Libraries must follow the objects: with ``--as-needed`` (the default on
     # this toolchain) a library listed before them is dropped, leaving the
