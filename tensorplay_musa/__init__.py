@@ -68,6 +68,18 @@ def load(verbose: bool = False) -> None:
         lib.tp_musa_reset_peak_memory_stats.argtypes = [ctypes.c_int]
         lib.tp_musa_empty_cache.argtypes = []
         lib.tp_musa_last_error.restype = ctypes.c_char_p
+        lib.tp_musa_capture_last_error.restype = ctypes.c_char_p
+        lib.tp_musa_capture_ready.restype = ctypes.c_int
+        lib.tp_musa_capture_stats.argtypes = [ctypes.POINTER(ctypes.c_int64)]
+        for _capture_fn in (
+            lib.tp_musa_capture_begin,
+            lib.tp_musa_capture_end,
+            lib.tp_musa_capture_invoke,
+        ):
+            _capture_fn.argtypes = [ctypes.c_int]
+            _capture_fn.restype = ctypes.c_int
+        lib.tp_musa_capture_reset.argtypes = []
+        lib.tp_musa_capture_reset.restype = ctypes.c_int
         _LIB = lib
 
         tp.utils.rename_privateuse1_backend("musa")

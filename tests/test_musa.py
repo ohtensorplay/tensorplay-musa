@@ -668,6 +668,32 @@ def test_activation_params():
     close(tp.softplus(x.to("musa"), 1.0, 20.0), tp.softplus(x, 1.0, 20.0), scale=10.0)
 
 
+# -- graph capture -----------------------------------------------------------
+
+
+def test_graph_capture_replay():
+    from tensorplay_musa.graph import Graph
+
+    tp.manual_seed(0)
+    w = rand(8, 4).to("musa")
+    b = rand(4).to("musa")
+    x = rand(2, 8).to("musa")
+    graph = Graph()
+    out = graph.capture(lambda: x @ w + b)
+    assert graph.ready
+
+    x2 = rand(2, 8).to("musa")
+    x.copy_(x2)
+    graph.replay()
+    tensorplay_musa.runtime.synchronize()
+    close(out, (x2 @ w + b).cpu(), scale=10.0)
+
+    allocations, blocks = graph.stats()
+    assert blocks >= 1
+    graph.reset()
+    assert not graph.ready
+
+
 # -- autograd and end to end -------------------------------------------------
 
 
