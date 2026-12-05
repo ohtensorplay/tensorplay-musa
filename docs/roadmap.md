@@ -39,14 +39,17 @@ need, then widens native coverage. This file tracks that order.
    dominates.  Activation coverage now spans `relu6`, `hardswish`,
    `hardsigmoid`, `leaky_relu`, `hardtanh`, `elu`, `selu`, `mish` and
    `softplus` alongside the elementwise forms.
-2. **muBLASLt for large products.** Heuristic algorithm selection for FP32,
-   TF32 and BF16, replacing the fixed muBLAS GEMM for the shapes where the
-   fixed algorithm loses.
-3. **MCCL collectives.** `broadcast`, `all_reduce`, `reduce`, `all_gather`,
-   `reduce_scatter`, `all_to_all`, wired into
-   `tensorplay.distributed` as the `mccl` backend.
-4. **Graph capture.** Keep the allocator hooks already present and add
-   capture begin/end/invoke entry points mirroring the MLU backend.
+2. **muBLASLt for large products.** The reference float GEMM path issues
+   `mublasGemmEx(..., MUBLAS_GEMM_DEFAULT)`, which the backend already matches;
+   muBLASLt heuristic selection is int8-only there, so no float change is
+   needed.  Revisit if int8 GEMM is added.
+3. **MCCL collectives.** Done: `broadcast`, `all_reduce`, `reduce`,
+   `all_gather`, `reduce_scatter`, `all_to_all` (built from send/recv),
+   point-to-point and group delimiters, wired into `tensorplay.distributed`
+   as the `mccl` backend.
+4. **Graph capture.** Done: begin/end/invoke/reset entry points over the MUSA
+   graph API plus a `Graph` Python wrapper, using the allocator capture hooks
+   already present.
 5. **Indexing and selection kernels.** All of `index_select`, `gather`,
    `masked_select`, `masked_scatter`, `where`, `scatter`, `scatter_add`,
    `scatter_reduce` sums, `index_add`, `index_copy`, `index_fill`, `put`,

@@ -124,18 +124,20 @@ tensorplay_musa/
   __init__.py        loads the extension, names the device "musa"
   _build.py          mixed g++/mcc JIT build with per-source caching
   runtime.py         tp.musa device/memory API
-  distributed.py     MCCL registration hook
-  csrc/              host C++: allocator, hooks, kernels, muBLAS, profiler
+  graph.py           Graph capture/replay wrapper
+  distributed.py     MCCL process group and registration
+  csrc/              host C++: allocator, hooks, kernels, muBLAS, profiler,
+                     graph capture, MCCL
   kernels/           device .mu translation units
 ```
 
 ## Status
 
-The native coverage above is implemented and tested on an MTT S4000. The
-following are deliberately still on the host fallback and are the next
-milestones: muDNN batch-norm and activation, muBLASLt for large matrix
-products, MCCL collectives, and graph capture. See
-[`docs/roadmap.md`](docs/roadmap.md).
+The native coverage above is implemented and tested on an MTT S4000, including
+graph capture and MCCL collectives.  The remaining performance milestone is
+vectorized elementwise kernels and multi-block reductions for very large
+tensors; muBLASLt heuristic selection is int8-only in the reference, so the
+float GEMM path already matches. See [`docs/roadmap.md`](docs/roadmap.md).
 
 ## License
 

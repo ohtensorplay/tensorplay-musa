@@ -102,9 +102,9 @@ print(prof.device_kernels().table())  # 显卡实际执行的 kernel
 
 ## 状态
 
-上述原生覆盖已在 MTT S4000 上实现并验证。以下仍刻意走主机回退，是下一阶段目标：
-muDNN BatchNorm/激活、大矩阵乘的 muBLASLt、MCCL 集合通信、图捕获。
-详见 [`docs/roadmap.md`](docs/roadmap.md)。
+上述原生覆盖已在 MTT S4000 上实现并验证，包含图捕获与 MCCL 集合通信。剩余的性能里程碑是
+向量化 elementwise 内核与大张量多块归约；参考实现的 muBLASLt 启发式仅用于 int8，浮点 GEMM
+路径已对齐。详见 [`docs/roadmap.md`](docs/roadmap.md)。
 
 ## 许可证
 
