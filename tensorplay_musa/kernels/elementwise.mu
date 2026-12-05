@@ -7,12 +7,12 @@
 namespace tpm {
 
 template <typename T>
-__device__ __forceinline__ T unary_value(int op, T x) {
-    return Scalar<T>::from(unary_apply(op, Scalar<T>::to_float(x)));
+__device__ __forceinline__ T unary_value(int op, T x, float p0, float p1) {
+    return Scalar<T>::from(unary_apply(op, Scalar<T>::to_float(x), p0, p1));
 }
 
 template <>
-__device__ __forceinline__ int64_t unary_value<int64_t>(int op, int64_t x) {
+__device__ __forceinline__ int64_t unary_value<int64_t>(int op, int64_t x, float p0, float p1) {
     switch (op) {
         case UN_NEG: return -x;
         case UN_ABS: return x < 0 ? -x : x;
@@ -27,23 +27,23 @@ __device__ __forceinline__ int64_t unary_value<int64_t>(int op, int64_t x) {
 }
 
 template <>
-__device__ __forceinline__ int32_t unary_value<int32_t>(int op, int32_t x) {
-    return static_cast<int32_t>(unary_value<int64_t>(op, x));
+__device__ __forceinline__ int32_t unary_value<int32_t>(int op, int32_t x, float p0, float p1) {
+    return static_cast<int32_t>(unary_value<int64_t>(op, x, p0, p1));
 }
 
 template <>
-__device__ __forceinline__ int16_t unary_value<int16_t>(int op, int16_t x) {
-    return static_cast<int16_t>(unary_value<int64_t>(op, x));
+__device__ __forceinline__ int16_t unary_value<int16_t>(int op, int16_t x, float p0, float p1) {
+    return static_cast<int16_t>(unary_value<int64_t>(op, x, p0, p1));
 }
 
 template <>
-__device__ __forceinline__ int8_t unary_value<int8_t>(int op, int8_t x) {
-    return static_cast<int8_t>(unary_value<int64_t>(op, x));
+__device__ __forceinline__ int8_t unary_value<int8_t>(int op, int8_t x, float p0, float p1) {
+    return static_cast<int8_t>(unary_value<int64_t>(op, x, p0, p1));
 }
 
 template <>
-__device__ __forceinline__ uint8_t unary_value<uint8_t>(int op, uint8_t x) {
-    return static_cast<uint8_t>(unary_value<int64_t>(op, x));
+__device__ __forceinline__ uint8_t unary_value<uint8_t>(int op, uint8_t x, float p0, float p1) {
+    return static_cast<uint8_t>(unary_value<int64_t>(op, x, p0, p1));
 }
 
 template <typename T>
@@ -84,13 +84,13 @@ __device__ __forceinline__ uint8_t binary_value<uint8_t>(int op, uint8_t a, uint
 }
 
 template <typename T>
-__global__ void unary_kernel(void* dst, const void* src, int op, int64_t n) {
+__global__ void unary_kernel(void* dst, const void* src, int op, int64_t n, float p0, float p1) {
     const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
     const T* in = static_cast<const T*>(src);
     T* out = static_cast<T*>(dst);
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
          i += step) {
-        out[i] = unary_value<T>(op, in[i]);
+        out[i] = unary_value<T>(op, in[i], p0, p1);
     }
 }
 
@@ -313,11 +313,11 @@ using namespace tpm;
 
 #define TP_UNARY_CASE(name, type)                                             \
     case name:                                                                \
-        unary_kernel<type><<<grid, block, 0, s>>>(dst, src, op, n);           \
+        unary_kernel<type><<<grid, block, 0, s>>>(dst, src, op, n, p0, p1);   \
         break;
 
 extern "C" int tp_musa_unary(void* dst, const void* src, int dtype, int op, int64_t n,
-                             musaStream_t s) {
+                             float p0, float p1, musaStream_t s) {
     if (n == 0) return 0;
     const int block = 256;
     const int grid = static_cast<int>((n + block - 1) / block < 4096 ? (n + block - 1) / block

@@ -119,7 +119,8 @@ int tp_musa_fill(void* dst, int dtype, double f, int64_t i, int64_t n, musaStrea
 int tp_musa_copy_strided(void* dst, const void* src, int dtype, Geo g, musaStream_t s);
 int tp_musa_cast(void* dst, int dst_dtype, const void* src, int src_dtype, Geo g,
                  musaStream_t s);
-int tp_musa_unary(void* dst, const void* src, int dtype, int op, int64_t n, musaStream_t s);
+int tp_musa_unary(void* dst, const void* src, int dtype, int op, int64_t n, float p0, float p1,
+                  musaStream_t s);
 int tp_musa_binary(void* dst, const void* a, const void* b, int dtype, int op, Geo g,
                    musaStream_t s);
 int tp_musa_affine(void* dst, const void* src, int dtype, double alpha, double beta, int64_t n,

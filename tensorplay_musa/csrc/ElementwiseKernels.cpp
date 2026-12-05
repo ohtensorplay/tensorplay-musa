@@ -39,6 +39,15 @@ enum UnaryOp : int {
     UN_TRUNC,
     UN_RECIP,
     UN_SQUARE,
+    UN_RELU6,
+    UN_HARDSWISH,
+    UN_HARDSIGMOID,
+    UN_LEAKY_RELU,
+    UN_ELU,
+    UN_SELU,
+    UN_MISH,
+    UN_SOFTPLUS,
+    UN_HARDTANH,
 };
 
 enum BinaryOp : int {
@@ -93,7 +102,7 @@ DType binary_result_dtype(const Tensor& a, const Tensor& b) {
 }
 
 std::optional<Tensor> unary_native(const Tensor& self, const std::optional<Tensor>& out,
-                                   int op) {
+                                   int op, double p0 = 0.0, double p1 = 0.0) {
     if (!self.device().is_privateuse1()) return std::nullopt;
     // Float64 math runs at host precision until a double kernel exists.
     if (self.dtype() == DType::Float64) return std::nullopt;
@@ -110,6 +119,7 @@ std::optional<Tensor> unary_native(const Tensor& self, const std::optional<Tenso
     if (y.numel() > 0) {
         DeviceGuard guard(index);
         check_launch(tp_musa_unary(y.data_ptr(), x.data_ptr(), *code, op, y.numel(),
+                                   static_cast<float>(p0), static_cast<float>(p1),
                                    stream(index)),
                      "unary");
     }
@@ -282,6 +292,59 @@ Tensor gelu_kernel(const Tensor& self, const std::string& approximate) {
         if (auto r = unary_native(self, std::nullopt, UN_GELU)) return *r;
     }
     return cpu_fallback::Kernel<"gelu", sig::gelu>::call(self, approximate);
+}
+
+Tensor relu6_kernel(const Tensor& self) {
+    if (auto r = unary_native(self, std::nullopt, UN_RELU6)) return *r;
+    return cpu_fallback::Kernel<"relu6", sig::relu6>::call(self);
+}
+
+Tensor hardswish_kernel(const Tensor& self) {
+    if (auto r = unary_native(self, std::nullopt, UN_HARDSWISH)) return *r;
+    return cpu_fallback::Kernel<"hardswish", sig::hardswish>::call(self);
+}
+
+Tensor hardsigmoid_kernel(const Tensor& self) {
+    if (auto r = unary_native(self, std::nullopt, UN_HARDSIGMOID)) return *r;
+    return cpu_fallback::Kernel<"hardsigmoid", sig::hardsigmoid>::call(self);
+}
+
+Tensor leaky_relu_kernel(const Tensor& self, const Scalar& negative_slope) {
+    if (auto r = unary_native(self, std::nullopt, UN_LEAKY_RELU,
+                              negative_slope.toDouble())) return *r;
+    return cpu_fallback::Kernel<"leaky_relu", sig::leaky_relu>::call(self, negative_slope);
+}
+
+Tensor hardtanh_kernel(const Tensor& self, const Scalar& min_val, const Scalar& max_val) {
+    if (auto r = unary_native(self, std::nullopt, UN_HARDTANH, min_val.toDouble(),
+                              max_val.toDouble())) return *r;
+    return cpu_fallback::Kernel<"hardtanh", sig::hardtanh>::call(self, min_val, max_val);
+}
+
+Tensor elu_kernel(const Tensor& self, const Scalar& alpha, const Scalar& scale,
+                  const Scalar& input_scale) {
+    // The device kernel covers the common alpha/scale/input_scale = 1 form;
+    // the general affine form stays on the host.
+    if (alpha.toDouble() == 1.0 && scale.toDouble() == 1.0 && input_scale.toDouble() == 1.0) {
+        if (auto r = unary_native(self, std::nullopt, UN_ELU, alpha.toDouble())) return *r;
+    }
+    return cpu_fallback::Kernel<"elu", sig::elu>::call(self, alpha, scale, input_scale);
+}
+
+Tensor selu_kernel(const Tensor& self) {
+    if (auto r = unary_native(self, std::nullopt, UN_SELU)) return *r;
+    return cpu_fallback::Kernel<"selu", sig::selu>::call(self);
+}
+
+Tensor mish_kernel(const Tensor& self) {
+    if (auto r = unary_native(self, std::nullopt, UN_MISH)) return *r;
+    return cpu_fallback::Kernel<"mish", sig::mish>::call(self);
+}
+
+Tensor softplus_kernel(const Tensor& self, const Scalar& beta, const Scalar& threshold) {
+    if (auto r = unary_native(self, std::nullopt, UN_SOFTPLUS, beta.toDouble(),
+                              threshold.toDouble())) return *r;
+    return cpu_fallback::Kernel<"softplus", sig::softplus>::call(self, beta, threshold);
 }
 
 Tensor sign_kernel(const Tensor& self) {
@@ -634,6 +697,15 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSAElementwiseKernels) {
     m.impl("sigmoid", static_cast<sig::sigmoid*>(&sigmoid_kernel));
     m.impl("relu", static_cast<sig::relu*>(&relu_kernel));
     m.impl("relu_", static_cast<sig::relu_*>(&relu__kernel));
+    m.impl("relu6", static_cast<sig::relu6*>(&relu6_kernel));
+    m.impl("hardswish", static_cast<sig::hardswish*>(&hardswish_kernel));
+    m.impl("hardsigmoid", static_cast<sig::hardsigmoid*>(&hardsigmoid_kernel));
+    m.impl("leaky_relu", static_cast<sig::leaky_relu*>(&leaky_relu_kernel));
+    m.impl("hardtanh", static_cast<sig::hardtanh*>(&hardtanh_kernel));
+    m.impl("elu", static_cast<sig::elu*>(&elu_kernel));
+    m.impl("selu", static_cast<sig::selu*>(&selu_kernel));
+    m.impl("mish", static_cast<sig::mish*>(&mish_kernel));
+    m.impl("softplus", static_cast<sig::softplus*>(&softplus_kernel));
     m.impl("silu", static_cast<sig::silu*>(&silu_kernel));
     m.impl("gelu", static_cast<sig::gelu*>(&gelu_kernel));
     m.impl("sign", static_cast<sig::sign*>(&sign_kernel));

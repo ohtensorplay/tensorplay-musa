@@ -48,6 +48,15 @@ enum UnaryOp : int {
     UN_TRUNC,
     UN_RECIP,
     UN_SQUARE,
+    UN_RELU6,
+    UN_HARDSWISH,
+    UN_HARDSIGMOID,
+    UN_LEAKY_RELU,
+    UN_ELU,
+    UN_SELU,
+    UN_MISH,
+    UN_SOFTPLUS,
+    UN_HARDTANH,
 };
 
 enum BinaryOp : int {
@@ -267,7 +276,10 @@ __device__ __forceinline__ float fmin_nan(float a, float b) {
 
 // The op is applied in float space, which is exact for the integer widths the
 // backend supports and matches the reference rounding for half operands.
-__device__ __forceinline__ float unary_apply(int op, float x) {
+// ``p0``/``p1`` carry the scalar parameters the parametric activations need
+// (negative slope, alpha, beta, threshold, min/max); the fixed-shape
+// activations ignore them.
+__device__ __forceinline__ float unary_apply(int op, float x, float p0, float p1) {
     switch (op) {
         case UN_NEG: return -x;
         case UN_ABS: return x < 0 ? -x : x;
@@ -292,6 +304,22 @@ __device__ __forceinline__ float unary_apply(int op, float x) {
         case UN_TRUNC: return truncf(x);
         case UN_RECIP: return 1.0f / x;
         case UN_SQUARE: return x * x;
+        case UN_RELU6: return x > 0 ? (x < 6 ? x : 6) : 0;
+        case UN_HARDSWISH: return x * (x > 3 ? 1.0f : (x < -3 ? 0.0f : (x + 3.0f) / 6.0f));
+        case UN_HARDSIGMOID: return x > 3 ? 1.0f : (x < -3 ? 0.0f : (x + 3.0f) / 6.0f);
+        case UN_LEAKY_RELU: return x >= 0 ? x : p0 * x;
+        case UN_ELU: return x >= 0 ? x : p0 * (expf(x) - 1.0f);
+        case UN_SELU: {
+            const float alpha = 1.6732632423543772f;
+            const float scale = 1.0507009873554805f;
+            return scale * (x >= 0 ? x : alpha * (expf(x) - 1.0f));
+        }
+        case UN_MISH: return x * tanhf(logf(1.0f + expf(x)));
+        case UN_SOFTPLUS: {
+            const float bx = p0 * x;
+            return bx > p1 ? x : logf(1.0f + expf(bx)) / p0;
+        }
+        case UN_HARDTANH: return x < p0 ? p0 : (x > p1 ? p1 : x);
         default: return x;
     }
 }

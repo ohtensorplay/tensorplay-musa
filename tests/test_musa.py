@@ -651,7 +651,25 @@ def test_index_put_and_embedding():
     close(device_emb.weight.grad, emb.weight.grad, scale=10.0)
 
 
+# -- activations -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["relu6", "hardswish", "hardsigmoid", "selu", "mish"])
+def test_activation(name):
+    x = rand(2, 8)
+    close(getattr(tp, name)(x.to("musa")), getattr(tp, name)(x), scale=10.0)
+
+
+def test_activation_params():
+    x = rand(2, 8)
+    close(tp.leaky_relu(x.to("musa"), 0.1), tp.leaky_relu(x, 0.1), scale=10.0)
+    close(tp.hardtanh(x.to("musa"), -0.5, 0.5), tp.hardtanh(x, -0.5, 0.5), scale=10.0)
+    close(tp.elu(x.to("musa"), 1.0, 1.0, 1.0), tp.elu(x, 1.0, 1.0, 1.0), scale=10.0)
+    close(tp.softplus(x.to("musa"), 1.0, 20.0), tp.softplus(x, 1.0, 20.0), scale=10.0)
+
+
 # -- autograd and end to end -------------------------------------------------
+
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_squared_error_backward(dtype):
