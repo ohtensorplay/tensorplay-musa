@@ -1,4 +1,5 @@
 #include "Mudnn.h"
+#include "MusaKernels.h"
 
 #include <algorithm>
 #include <array>
@@ -46,15 +47,21 @@ std::optional<mudnnDataType_t> mudnn_dtype(DType dtype) {
     }
 }
 
-mudnnHandle_t handle(int index) {
-    struct Handles {
-        std::array<mudnnHandle_t, kMaxDevices> handles{};
-    };
+namespace {
+struct MudnnThreadHandles {
+    std::array<mudnnHandle_t, kMaxDevices> handles{};
+};
+MudnnThreadHandles* mudnn_thread_handles() {
     // Leaked on purpose: destroying a handle during interpreter teardown can
     // race the runtime's own shutdown.
-    thread_local Handles* local = new Handles();
+    thread_local MudnnThreadHandles* local = new MudnnThreadHandles();
+    return local;
+}
+} // namespace
+
+mudnnHandle_t handle(int index) {
     if (index < 0 || index >= kMaxDevices) return nullptr;
-    mudnnHandle_t& h = local->handles[index];
+    mudnnHandle_t& h = mudnn_thread_handles()->handles[index];
     if (h == nullptr) {
         DeviceGuard guard(index);
         if (!ok(mudnnCreate(&h))) return nullptr;
@@ -63,13 +70,69 @@ mudnnHandle_t handle(int index) {
     return h;
 }
 
+void mudnn_unbind_stream(int index, musaStream_t s) {
+    if (index < 0 || index >= kMaxDevices || s == nullptr) return;
+    mudnnHandle_t h = mudnn_thread_handles()->handles[index];
+    if (h != nullptr) {
+        (void)mudnnSetStream(h, default_stream(index));
+    }
+}
+
 Workspace::Workspace(size_t nbytes, int index)
     : data_(nbytes == 0 ? DataPtr()
                         : allocator()->allocate(nbytes, Device(DeviceType::PrivateUse1, index))),
       size_(nbytes) {}
 
+bool is_channels_last_2d(const Tensor& t) {
+    if (t.dim() != 4) return false;
+    const int64_t n = t.size(0), c = t.size(1), h = t.size(2), w = t.size(3);
+    if (c <= 1 && h * w <= 1) return false;
+    const auto st = t.strides();
+    if (st[1] != 1) return false;
+    if (w > 1 && st[3] != c) return false;
+    if (h > 1 && st[2] != w * c) return false;
+    if (n > 1 && st[0] != h * w * c) return false;
+    return !(h == 1 && w == 1 && st[1] == 1 && st[2] == 1 && st[3] == 1);
+}
+
+bool is_channels_last_3d(const Tensor& t) {
+    if (t.dim() != 5) return false;
+    const int64_t n = t.size(0), c = t.size(1), d = t.size(2), h = t.size(3), w = t.size(4);
+    if (c <= 1 && d * h * w <= 1) return false;
+    const auto st = t.strides();
+    if (st[1] != 1) return false;
+    if (w > 1 && st[4] != c) return false;
+    if (h > 1 && st[3] != w * c) return false;
+    if (d > 1 && st[2] != h * w * c) return false;
+    if (n > 1 && st[0] != d * h * w * c) return false;
+    return !(d == 1 && h == 1 && w == 1);
+}
+
+Tensor empty_channels_last_on(const std::vector<int64_t>& sizes, DType dtype, int index) {
+    if (sizes.size() == 4) {
+        Tensor buf = empty_on({sizes[0], sizes[2], sizes[3], sizes[1]}, dtype, index);
+        return buf.permute({0, 3, 1, 2});
+    }
+    if (sizes.size() == 5) {
+        Tensor buf = empty_on({sizes[0], sizes[2], sizes[3], sizes[4], sizes[1]}, dtype, index);
+        return buf.permute({0, 4, 1, 2, 3});
+    }
+    return empty_on(sizes, dtype, index);
+}
+
+Tensor to_channels_last_on_device(const Tensor& t) {
+    if (is_channels_last(t)) return t;
+    if (t.dim() == 4) {
+        return contiguous_on_device(t.permute({0, 2, 3, 1})).permute({0, 3, 1, 2});
+    }
+    if (t.dim() == 5) {
+        return contiguous_on_device(t.permute({0, 2, 3, 4, 1})).permute({0, 4, 1, 2, 3});
+    }
+    return contiguous_on_device(t);
+}
+
 TensorDesc::TensorDesc(const Tensor& t) {
-    set(t.sizes().vec(), t.strides(), t.dtype());
+    set(t.sizes().vec(), t.strides(), t.dtype(), is_channels_last(t));
 }
 
 TensorDesc::TensorDesc(const std::vector<int64_t>& sizes, DType dtype) {
@@ -78,11 +141,11 @@ TensorDesc::TensorDesc(const std::vector<int64_t>& sizes, DType dtype) {
         strides[static_cast<size_t>(i)] =
             strides[static_cast<size_t>(i + 1)] * sizes[static_cast<size_t>(i + 1)];
     }
-    set(sizes, strides, dtype);
+    set(sizes, strides, dtype, false);
 }
 
 void TensorDesc::set(const std::vector<int64_t>& sizes, const std::vector<int64_t>& strides,
-                     DType dtype) {
+                     DType dtype, bool nhwc) {
     const auto type = mudnn_dtype(dtype);
     if (!type.has_value()) return;
     std::vector<int> dims, steps;
@@ -93,6 +156,15 @@ void TensorDesc::set(const std::vector<int64_t>& sizes, const std::vector<int64_
     }
     mudnnTensorDescriptor_t desc = nullptr;
     if (!ok(mudnnCreateTensorDescriptor(&desc))) return;
+    if (nhwc && dims.size() == 4) {
+        if (!ok(mudnnSetTensor4dDescriptor(desc, MUDNN_TENSOR_NHWC, *type, dims[0], dims[1],
+                                           dims[2], dims[3]))) {
+            mudnnDestroyTensorDescriptor(desc);
+            return;
+        }
+        desc_ = desc;
+        return;
+    }
     if (!ok(mudnnSetTensorNdDescriptor(desc, *type, static_cast<int>(dims.size()), dims.data(),
                                        steps.data()))) {
         mudnnDestroyTensorDescriptor(desc);
@@ -114,15 +186,19 @@ TensorDesc& TensorDesc::operator=(TensorDesc&& other) noexcept {
     return *this;
 }
 
-FilterDesc::FilterDesc(const Tensor& w) {
+FilterDesc::FilterDesc(const Tensor& w, bool channels_last) {
     const auto type = mudnn_dtype(w.dtype());
     if (!type.has_value()) return;
     std::vector<int> dims;
     if (!to_int_dims(w.sizes().vec(), &dims) || dims.empty()) return;
     mudnnFilterDescriptor_t desc = nullptr;
     if (!ok(mudnnCreateFilterDescriptor(&desc))) return;
-    if (!ok(mudnnSetFilterNdDescriptor(desc, *type, MUDNN_TENSOR_NCHW,
-                                       static_cast<int>(dims.size()), dims.data()))) {
+    mudnnTensorFormat_t fmt = MUDNN_TENSOR_NCHW;
+    if (channels_last) {
+        fmt = (dims.size() == 5) ? MUDNN_TENSOR_NDHWC : MUDNN_TENSOR_NHWC;
+    }
+    if (!ok(mudnnSetFilterNdDescriptor(desc, *type, fmt, static_cast<int>(dims.size()),
+                                       dims.data()))) {
         mudnnDestroyFilterDescriptor(desc);
         return;
     }

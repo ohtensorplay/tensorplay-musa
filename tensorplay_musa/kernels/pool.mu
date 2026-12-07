@@ -190,6 +190,32 @@ __device__ __forceinline__ int64_t pool_argmax(const T* src, const Pool& p, int6
 }
 
 template <typename T>
+__device__ __forceinline__ void pool_atomic_add(T* addr, float val) {
+    atomicAdd(addr, Scalar<T>::from(val));
+}
+
+template <>
+__device__ __forceinline__ void pool_atomic_add<__mt_bfloat16>(__mt_bfloat16* addr, float val) {
+    uintptr_t a = reinterpret_cast<uintptr_t>(addr);
+    uint32_t* aligned = reinterpret_cast<uint32_t*>(a & ~uintptr_t(3));
+    const bool high = (a & 2) != 0;
+    uint32_t old = *aligned, assumed;
+    do {
+        assumed = old;
+        uint16_t raw = high ? static_cast<uint16_t>(assumed >> 16)
+                            : static_cast<uint16_t>(assumed & 0xFFFFu);
+        __mt_bfloat16 h;
+        *reinterpret_cast<uint16_t*>(&h) = raw;
+        __mt_bfloat16 updated =
+            Scalar<__mt_bfloat16>::from(Scalar<__mt_bfloat16>::to_float(h) + val);
+        uint16_t new_raw = *reinterpret_cast<const uint16_t*>(&updated);
+        uint32_t next = high ? ((assumed & 0x0000FFFFu) | (static_cast<uint32_t>(new_raw) << 16))
+                             : ((assumed & 0xFFFF0000u) | static_cast<uint32_t>(new_raw));
+        old = atomicCAS(aligned, assumed, next);
+    } while (assumed != old);
+}
+
+template <typename T>
 __device__ __forceinline__ void pool_scatter_avg(T* grad, const T* grad_out, const Pool& p,
                                                  int64_t batch, int64_t channel,
                                                  const int64_t* o, int64_t linear) {
@@ -233,7 +259,7 @@ __device__ __forceinline__ void pool_scatter_avg(T* grad, const T* grad_out, con
                     continue;
                 }
                 const int64_t offset = base + i0 * stride0 + i1 * p.in[2] + i2;
-                atomicAdd(grad + offset, Scalar<T>::from(share));
+                pool_atomic_add(grad + offset, share);
             }
         }
     }
@@ -254,7 +280,7 @@ __global__ void pool_backward(const T* grad_out, const T* src, T* grad_in, Pool 
             const int64_t plane = p.in[0] * p.in[1] * p.in[2];
             const int64_t base = (batch * p.c + channel) * plane;
             const float go = Scalar<T>::to_float(Scalar<T>::load(grad_out + linear));
-            atomicAdd(grad_in + base + winner, Scalar<T>::from(go));
+            pool_atomic_add(grad_in + base + winner, go);
         }
     } else {
         pool_scatter_avg(grad_in, grad_out, p, batch, channel, o, linear);
@@ -273,7 +299,7 @@ __global__ void pool_max_backward_indices(const T* grad_out, const int64_t* indi
     if (winner < 0 || winner >= in_plane) return;
     const int64_t plane = linear / out_spatial;
     const float go = Scalar<T>::to_float(Scalar<T>::load(grad_out + linear));
-    atomicAdd(grad_in + plane * in_plane + winner, Scalar<T>::from(go));
+    pool_atomic_add(grad_in + plane * in_plane + winner, go);
 }
 
 } // namespace tpm
@@ -322,6 +348,11 @@ int tp_musa_pool_backward(const void* grad_out, const void* src, void* grad_in, 
                 static_cast<const __half*>(grad_out), static_cast<const __half*>(src),
                 static_cast<__half*>(grad_in), p);
             break;
+        case tpm::BF16:
+            tpm::pool_backward<__mt_bfloat16><<<grid, block, 0, s>>>(
+                static_cast<const __mt_bfloat16*>(grad_out), static_cast<const __mt_bfloat16*>(src),
+                static_cast<__mt_bfloat16*>(grad_in), p);
+            break;
         default:
             return -1;
     }
@@ -345,6 +376,11 @@ int tp_musa_pool_backward_indices(const void* grad_out, const void* indices, voi
             tpm::pool_max_backward_indices<__half><<<grid, block, 0, s>>>(
                 static_cast<const __half*>(grad_out), idx, static_cast<__half*>(grad_in), total,
                 out_spatial, in_plane);
+            break;
+        case tpm::BF16:
+            tpm::pool_max_backward_indices<__mt_bfloat16><<<grid, block, 0, s>>>(
+                static_cast<const __mt_bfloat16*>(grad_out), idx,
+                static_cast<__mt_bfloat16*>(grad_in), total, out_spatial, in_plane);
             break;
         default:
             return -1;

@@ -16,9 +16,15 @@
 // backward-filter pass with the two data operands exchanged.
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <vector>
+
+#include <mudnncxx/mudnn.h>
 
 #include "CpuFallback.h"
 #include "Dispatcher.h"
@@ -147,9 +153,9 @@ public:
             return false;
         }
         if (!ok(mudnnSetConvolutionGroupCount(desc_, static_cast<int>(g.groups)))) return false;
-        // Full float precision: the reduced-precision fast path would drift
-        // the result away from the exact convolution.
-        mudnnSetConvolutionMathType(desc_, MUDNN_FMA_MATH);
+        // Honor global TF32 control: TensorOp when enabled, strict FMA when disabled.
+        mudnnSetConvolutionMathType(desc_,
+                                    allow_tf32_dnn() ? MUDNN_TENSOR_OP_MATH : MUDNN_FMA_MATH);
         return true;
     }
 
@@ -159,6 +165,86 @@ private:
     mudnnConvolutionDescriptor_t desc_ = nullptr;
 };
 
+// Heuristic cache for muDNN convolution algorithms keyed by shape/geometry/dtype/tf32.
+struct ConvAlgoKey {
+    int kind; // 0 = fwd, 1 = bwd_data, 2 = bwd_filter
+    int device;
+    int dtype;
+    int tf32;
+    int is_nhwc;
+    int groups;
+    int nd;
+    int64_t x[5]{};
+    int64_t w[5]{};
+    int stride[3]{};
+    int pad[3]{};
+    int dil[3]{};
+
+    bool operator==(const ConvAlgoKey& o) const {
+        if (kind != o.kind || device != o.device || dtype != o.dtype || tf32 != o.tf32 ||
+            is_nhwc != o.is_nhwc || groups != o.groups || nd != o.nd) {
+            return false;
+        }
+        for (int i = 0; i < 5; ++i) {
+            if (x[i] != o.x[i] || w[i] != o.w[i]) return false;
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (stride[i] != o.stride[i] || pad[i] != o.pad[i] || dil[i] != o.dil[i]) return false;
+        }
+        return true;
+    }
+};
+
+struct ConvAlgoKeyHash {
+    size_t operator()(const ConvAlgoKey& k) const {
+        size_t h = static_cast<size_t>(k.kind) * 2654435761ULL;
+        auto mix = [&](int64_t v) {
+            h ^= static_cast<size_t>(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        };
+        mix(k.device);
+        mix(k.dtype);
+        mix(k.tf32);
+        mix(k.is_nhwc);
+        mix(k.groups);
+        mix(k.nd);
+        for (int i = 0; i < 5; ++i) {
+            mix(k.x[i]);
+            mix(k.w[i]);
+        }
+        for (int i = 0; i < 3; ++i) {
+            mix(k.stride[i]);
+            mix(k.pad[i]);
+            mix(k.dil[i]);
+        }
+        return h;
+    }
+};
+
+ConvAlgoKey make_conv_key(int kind, int device, DType dt, const Tensor& x, const Tensor& w,
+                          const Geometry& g, bool is_nhwc) {
+    ConvAlgoKey k{};
+    k.kind = kind;
+    k.device = device;
+    k.dtype = static_cast<int>(dt);
+    k.tf32 = allow_tf32_dnn() ? 1 : 0;
+    k.is_nhwc = is_nhwc ? 1 : 0;
+    k.groups = static_cast<int>(g.groups);
+    k.nd = g.dim;
+    for (int i = 0; i < g.dim && i < 5; ++i) {
+        k.x[i] = x.size(i);
+        k.w[i] = w.size(i);
+    }
+    for (int i = 0; i < g.spatial() && i < 3; ++i) {
+        k.stride[i] = g.stride[static_cast<size_t>(i)];
+        k.pad[i] = g.padding[static_cast<size_t>(i)];
+        k.dil[i] = g.dilation[static_cast<size_t>(i)];
+    }
+    return k;
+}
+
+std::mutex g_conv_cache_mu;
+std::unordered_map<ConvAlgoKey, int, ConvAlgoKeyHash> g_conv_algo_cache;
+
 // out += bias, broadcast over every axis but the channel one.
 void add_channel_bias(Tensor& out, const Tensor& bias) {
     if (out.numel() == 0) return;
@@ -167,93 +253,364 @@ void add_channel_bias(Tensor& out, const Tensor& bias) {
     out.add_(bias.reshape(shape));
 }
 
-// y = convolution of ``x`` with ``w``; every operand is contiguous
-// channel-first already.
-bool launch_forward(const Tensor& x, const Tensor& w, const Geometry& g, const Tensor& y) {
+// y = convolution of ``x`` with ``w``; supports both NCHW/NCDHW and native NHWC/NDHWC.
+bool launch_forward(const Tensor& x, const Tensor& w, const Geometry& g, const Tensor& y,
+                    bool is_nhwc = false) {
     const int index = index_of(y.device());
     DeviceGuard guard(index);
     mudnnHandle_t h = handle(index);
     if (h == nullptr) return false;
     TensorDesc x_desc(x), y_desc(y);
-    FilterDesc w_desc(w);
+    FilterDesc w_desc(w, is_nhwc);
     if (!x_desc.valid() || !y_desc.valid() || !w_desc.valid()) return false;
     ConvOpDesc conv;
     if (!conv.build(g)) return false;
 
-    const auto algo = MUDNN_CONVOLUTION_FWD_ALGO_GEMM;
+    const ConvAlgoKey key = make_conv_key(0, index, x.dtype(), x, w, g, is_nhwc);
+    mudnnConvolutionFwdAlgo_t algo = MUDNN_CONVOLUTION_FWD_ALGO_GEMM;
+    bool cached = false;
+    {
+        std::lock_guard<std::mutex> lock(g_conv_cache_mu);
+        auto it = g_conv_algo_cache.find(key);
+        if (it != g_conv_algo_cache.end()) {
+            algo = static_cast<mudnnConvolutionFwdAlgo_t>(it->second);
+            cached = true;
+        }
+    }
+    if (!cached) {
+        mudnnConvolutionFwdAlgoPerf_t perf[4]{};
+        int returned = 0;
+        if (ok(mudnnGetConvolutionForwardAlgorithm_v7(h, x_desc.get(), w_desc.get(), conv.get(),
+                                                      y_desc.get(), 4, &returned, perf)) &&
+            returned > 0) {
+            for (int i = 0; i < returned; ++i) {
+                if (perf[i].status == MUDNN_STATUS_SUCCESS) {
+                    algo = perf[i].algo;
+                    break;
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lock(g_conv_cache_mu);
+        if (g_conv_algo_cache.size() > 4096) g_conv_algo_cache.clear();
+        g_conv_algo_cache.emplace(key, static_cast<int>(algo));
+    }
+
     size_t ws_size = 0;
     if (!ok(mudnnGetConvolutionForwardWorkspaceSize(h, x_desc.get(), w_desc.get(), conv.get(),
                                                     y_desc.get(), algo, &ws_size))) {
-        return false;
+        algo = MUDNN_CONVOLUTION_FWD_ALGO_GEMM;
+        if (!ok(mudnnGetConvolutionForwardWorkspaceSize(h, x_desc.get(), w_desc.get(), conv.get(),
+                                                        y_desc.get(), algo, &ws_size))) {
+            return false;
+        }
     }
     Workspace ws(ws_size, index);
     const float alpha = 1.0f;
     const float beta = 0.0f;
-    return ok(mudnnConvolutionForward(h, &alpha, x_desc.get(), x.data_ptr(), w_desc.get(),
-                                      w.data_ptr(), conv.get(), algo, ws.get(), ws.size(), &beta,
-                                      y_desc.get(), y.data_ptr()));
+    if (ok(mudnnConvolutionForward(h, &alpha, x_desc.get(), x.data_ptr(), w_desc.get(),
+                                   w.data_ptr(), conv.get(), algo, ws.get(), ws.size(), &beta,
+                                   y_desc.get(), y.data_ptr()))) {
+        return true;
+    }
+    if (algo != MUDNN_CONVOLUTION_FWD_ALGO_GEMM) {
+        algo = MUDNN_CONVOLUTION_FWD_ALGO_GEMM;
+        if (ok(mudnnGetConvolutionForwardWorkspaceSize(h, x_desc.get(), w_desc.get(), conv.get(),
+                                                       y_desc.get(), algo, &ws_size))) {
+            Workspace ws2(ws_size, index);
+            return ok(mudnnConvolutionForward(h, &alpha, x_desc.get(), x.data_ptr(), w_desc.get(),
+                                              w.data_ptr(), conv.get(), algo, ws2.get(), ws2.size(),
+                                              &beta, y_desc.get(), y.data_ptr()));
+        }
+    }
+    return false;
 }
 
 // diff_x = backward-data(filter, diff_y): the gradient of a convolution's
 // input, and equally the transposed convolution's forward result.
 bool launch_bwd_data(const Tensor& filter, const Tensor& diff_y, const Geometry& g,
-                     const Tensor& diff_x) {
+                     const Tensor& diff_x, bool is_nhwc = false) {
     const int index = index_of(diff_x.device());
     DeviceGuard guard(index);
     mudnnHandle_t h = handle(index);
     if (h == nullptr) return false;
-    FilterDesc f_desc(filter);
+    FilterDesc f_desc(filter, is_nhwc);
     TensorDesc dy_desc(diff_y), dx_desc(diff_x);
     if (!f_desc.valid() || !dy_desc.valid() || !dx_desc.valid()) return false;
     ConvOpDesc conv;
     if (!conv.build(g)) return false;
 
-    const auto algo = MUDNN_CONVOLUTION_BWD_DATA_ALGO_GEMM;
+    const ConvAlgoKey key = make_conv_key(1, index, diff_x.dtype(), diff_x, filter, g, is_nhwc);
+    mudnnConvolutionBwdDataAlgo_t algo = MUDNN_CONVOLUTION_BWD_DATA_ALGO_GEMM;
+    bool cached = false;
+    {
+        std::lock_guard<std::mutex> lock(g_conv_cache_mu);
+        auto it = g_conv_algo_cache.find(key);
+        if (it != g_conv_algo_cache.end()) {
+            algo = static_cast<mudnnConvolutionBwdDataAlgo_t>(it->second);
+            cached = true;
+        }
+    }
+    if (!cached) {
+        mudnnConvolutionBwdDataAlgoPerf_t perf[4]{};
+        int returned = 0;
+        if (ok(mudnnGetConvolutionBackwardDataAlgorithm_v7(h, f_desc.get(), dy_desc.get(),
+                                                           conv.get(), dx_desc.get(), 4, &returned,
+                                                           perf)) &&
+            returned > 0) {
+            for (int i = 0; i < returned; ++i) {
+                if (perf[i].status == MUDNN_STATUS_SUCCESS) {
+                    algo = perf[i].algo;
+                    break;
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lock(g_conv_cache_mu);
+        if (g_conv_algo_cache.size() > 4096) g_conv_algo_cache.clear();
+        g_conv_algo_cache.emplace(key, static_cast<int>(algo));
+    }
+
     size_t ws_size = 0;
     if (!ok(mudnnGetConvolutionBackwardDataWorkspaceSize(h, f_desc.get(), dy_desc.get(),
                                                          conv.get(), dx_desc.get(), algo,
                                                          &ws_size))) {
-        return false;
+        algo = MUDNN_CONVOLUTION_BWD_DATA_ALGO_GEMM;
+        if (!ok(mudnnGetConvolutionBackwardDataWorkspaceSize(h, f_desc.get(), dy_desc.get(),
+                                                             conv.get(), dx_desc.get(), algo,
+                                                             &ws_size))) {
+            return false;
+        }
     }
     Workspace ws(ws_size, index);
     const float alpha = 1.0f;
     const float beta = 0.0f;
-    return ok(mudnnConvolutionBackwardData(h, &alpha, f_desc.get(), filter.data_ptr(),
-                                           dy_desc.get(), diff_y.data_ptr(), conv.get(), algo,
-                                           ws.get(), ws.size(), &beta, dx_desc.get(),
-                                           diff_x.data_ptr()));
+    if (ok(mudnnConvolutionBackwardData(h, &alpha, f_desc.get(), filter.data_ptr(), dy_desc.get(),
+                                        diff_y.data_ptr(), conv.get(), algo, ws.get(), ws.size(),
+                                        &beta, dx_desc.get(), diff_x.data_ptr()))) {
+        return true;
+    }
+    if (algo != MUDNN_CONVOLUTION_BWD_DATA_ALGO_GEMM) {
+        algo = MUDNN_CONVOLUTION_BWD_DATA_ALGO_GEMM;
+        if (ok(mudnnGetConvolutionBackwardDataWorkspaceSize(h, f_desc.get(), dy_desc.get(),
+                                                            conv.get(), dx_desc.get(), algo,
+                                                            &ws_size))) {
+            Workspace ws2(ws_size, index);
+            return ok(mudnnConvolutionBackwardData(
+                h, &alpha, f_desc.get(), filter.data_ptr(), dy_desc.get(), diff_y.data_ptr(),
+                conv.get(), algo, ws2.get(), ws2.size(), &beta, dx_desc.get(), diff_x.data_ptr()));
+        }
+    }
+    return false;
 }
 
 // diff_w = backward-filter(x, diff_y): the gradient of a convolution's filter.
 bool launch_bwd_filter(const Tensor& x, const Tensor& diff_y, const Geometry& g,
-                       const Tensor& diff_w) {
+                       const Tensor& diff_w, bool is_nhwc = false) {
     const int index = index_of(diff_w.device());
     DeviceGuard guard(index);
     mudnnHandle_t h = handle(index);
     if (h == nullptr) return false;
     TensorDesc x_desc(x), dy_desc(diff_y);
-    FilterDesc dw_desc(diff_w);
+    FilterDesc dw_desc(diff_w, is_nhwc);
     if (!x_desc.valid() || !dy_desc.valid() || !dw_desc.valid()) return false;
     ConvOpDesc conv;
     if (!conv.build(g)) return false;
 
-    const auto algo = MUDNN_CONVOLUTION_BWD_FILTER_ALGO_GEMM;
+    const ConvAlgoKey key = make_conv_key(2, index, diff_w.dtype(), x, diff_w, g, is_nhwc);
+    mudnnConvolutionBwdFilterAlgo_t algo = MUDNN_CONVOLUTION_BWD_FILTER_ALGO_GEMM;
+    bool cached = false;
+    {
+        std::lock_guard<std::mutex> lock(g_conv_cache_mu);
+        auto it = g_conv_algo_cache.find(key);
+        if (it != g_conv_algo_cache.end()) {
+            algo = static_cast<mudnnConvolutionBwdFilterAlgo_t>(it->second);
+            cached = true;
+        }
+    }
+    if (!cached) {
+        mudnnConvolutionBwdFilterAlgoPerf_t perf[4]{};
+        int returned = 0;
+        if (ok(mudnnGetConvolutionBackwardFilterAlgorithm_v7(h, x_desc.get(), dy_desc.get(),
+                                                             conv.get(), dw_desc.get(), 4,
+                                                             &returned, perf)) &&
+            returned > 0) {
+            for (int i = 0; i < returned; ++i) {
+                if (perf[i].status == MUDNN_STATUS_SUCCESS) {
+                    algo = perf[i].algo;
+                    break;
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lock(g_conv_cache_mu);
+        if (g_conv_algo_cache.size() > 4096) g_conv_algo_cache.clear();
+        g_conv_algo_cache.emplace(key, static_cast<int>(algo));
+    }
+
     size_t ws_size = 0;
     if (!ok(mudnnGetConvolutionBackwardFilterWorkspaceSize(h, x_desc.get(), dy_desc.get(),
                                                            conv.get(), dw_desc.get(), algo,
                                                            &ws_size))) {
-        return false;
+        algo = MUDNN_CONVOLUTION_BWD_FILTER_ALGO_GEMM;
+        if (!ok(mudnnGetConvolutionBackwardFilterWorkspaceSize(h, x_desc.get(), dy_desc.get(),
+                                                               conv.get(), dw_desc.get(), algo,
+                                                               &ws_size))) {
+            return false;
+        }
     }
     Workspace ws(ws_size, index);
     const float alpha = 1.0f;
     const float beta = 0.0f;
-    return ok(mudnnConvolutionBackwardFilter(h, &alpha, x_desc.get(), x.data_ptr(),
-                                             dy_desc.get(), diff_y.data_ptr(), conv.get(), algo,
-                                             ws.get(), ws.size(), &beta, dw_desc.get(),
-                                             diff_w.data_ptr()));
+    if (ok(mudnnConvolutionBackwardFilter(h, &alpha, x_desc.get(), x.data_ptr(), dy_desc.get(),
+                                          diff_y.data_ptr(), conv.get(), algo, ws.get(), ws.size(),
+                                          &beta, dw_desc.get(), diff_w.data_ptr()))) {
+        return true;
+    }
+    if (algo != MUDNN_CONVOLUTION_BWD_FILTER_ALGO_GEMM) {
+        algo = MUDNN_CONVOLUTION_BWD_FILTER_ALGO_GEMM;
+        if (ok(mudnnGetConvolutionBackwardFilterWorkspaceSize(h, x_desc.get(), dy_desc.get(),
+                                                              conv.get(), dw_desc.get(), algo,
+                                                              &ws_size))) {
+            Workspace ws2(ws_size, index);
+            return ok(mudnnConvolutionBackwardFilter(
+                h, &alpha, x_desc.get(), x.data_ptr(), dy_desc.get(), diff_y.data_ptr(), conv.get(),
+                algo, ws2.get(), ws2.size(), &beta, dw_desc.get(), diff_w.data_ptr()));
+        }
+    }
+    return false;
 }
 
 // =================================================================== cores
+
+// Native NHWC / NDHWC Convolution via muDNN C++ API (::musa::dnn::Convolution).
+namespace cxx_nhwc {
+
+constexpr int kMaxDevices = 64;
+
+::musa::dnn::Handle* cxx_handle(int index) {
+    struct Handles {
+        std::array<::musa::dnn::Handle*, kMaxDevices> h{};
+    };
+    thread_local Handles* local = new Handles();
+    if (index < 0 || index >= kMaxDevices) return nullptr;
+    auto*& h = local->h[index];
+    if (h == nullptr) {
+        DeviceGuard guard(index);
+        h = new ::musa::dnn::Handle(index);
+    }
+    h->SetStream(stream(index));
+    return h;
+}
+
+bool to_cxx_type(DType dt, ::musa::dnn::Tensor::Type* out) {
+    switch (dt) {
+        case DType::Float32:
+            *out = ::musa::dnn::Tensor::Type::FLOAT;
+            return true;
+        case DType::Float16:
+            *out = ::musa::dnn::Tensor::Type::HALF;
+            return true;
+        case DType::BFloat16:
+            *out = ::musa::dnn::Tensor::Type::BFLOAT16;
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool make_nhwc_tensor(const Tensor& t, ::musa::dnn::Tensor* out) {
+    ::musa::dnn::Tensor::Type ty{};
+    if (!to_cxx_type(t.dtype(), &ty)) return false;
+    out->SetType(ty);
+    if (t.dim() == 4) {
+        out->SetFormat(::musa::dnn::Tensor::Format::NHWC);
+        out->SetNdInfo({t.size(0), t.size(2), t.size(3), t.size(1)});
+    } else if (t.dim() == 5) {
+        out->SetFormat(::musa::dnn::Tensor::Format::NDHWC);
+        out->SetNdInfo({t.size(0), t.size(2), t.size(3), t.size(4), t.size(1)});
+    } else {
+        return false;
+    }
+    out->SetAddr(const_cast<void*>(t.data_ptr()));
+    return true;
+}
+
+::musa::dnn::MemoryMaintainer make_maintainer(int index) {
+    return [index](size_t nbytes) -> ::musa::dnn::MemoryHandler {
+        if (nbytes == 0) return ::musa::dnn::MemoryHandler(nullptr, [](void*) {});
+        auto* holder = new DataPtr(
+            allocator()->allocate(nbytes, Device(DeviceType::PrivateUse1, index)));
+        return ::musa::dnn::MemoryHandler(holder->get(), [holder](void*) { delete holder; });
+    };
+}
+
+bool configure_conv(const Geometry& g, DType dtype, ::musa::dnn::Convolution* conv) {
+    if (conv->SetNdInfo(g.spatial(), g.padding.data(), g.stride.data(), g.dilation.data()) !=
+        ::musa::dnn::Status::SUCCESS) {
+        return false;
+    }
+    if (conv->SetGroups(static_cast<int>(g.groups)) != ::musa::dnn::Status::SUCCESS) {
+        return false;
+    }
+    // FP16 / BF16 always require Tensor Core mode in muDNN; allow_tf32_dnn only gates FP32.
+    const bool use_tensor = (dtype != DType::Float32) || allow_tf32_dnn();
+    conv->SetComputeMode(use_tensor ? ::musa::dnn::Convolution::ComputeMode::TENSOR
+                                    : ::musa::dnn::Convolution::ComputeMode::SCALAR);
+    return true;
+}
+
+bool launch_fwd(const Tensor& x, const Tensor& w, const Geometry& g, const Tensor& y) {
+    const int index = index_of(y.device());
+    DeviceGuard guard(index);
+    auto* h = cxx_handle(index);
+    if (!h) return false;
+    ::musa::dnn::Tensor xt, wt, yt;
+    if (!make_nhwc_tensor(x, &xt) || !make_nhwc_tensor(w, &wt) || !make_nhwc_tensor(y, &yt)) {
+        return false;
+    }
+    ::musa::dnn::Convolution conv;
+    if (!configure_conv(g, x.dtype(), &conv)) return false;
+    ::musa::dnn::Convolution::Algorithm algo = ::musa::dnn::Convolution::Algorithm::IMPLICIT_GEMM;
+    conv.GetRecommendForwardAlgorithm(*h, algo, yt, xt, wt);
+    auto st = conv.Run(*h, yt, xt, wt, algo, make_maintainer(index));
+    return st == ::musa::dnn::Status::SUCCESS;
+}
+
+bool launch_bwd_data(const Tensor& w, const Tensor& dy, const Geometry& g, const Tensor& dx) {
+    const int index = index_of(dx.device());
+    DeviceGuard guard(index);
+    auto* h = cxx_handle(index);
+    if (!h) return false;
+    ::musa::dnn::Tensor dxt, dyt, wt;
+    if (!make_nhwc_tensor(dx, &dxt) || !make_nhwc_tensor(dy, &dyt) || !make_nhwc_tensor(w, &wt)) {
+        return false;
+    }
+    ::musa::dnn::Convolution conv;
+    if (!configure_conv(g, dx.dtype(), &conv)) return false;
+    ::musa::dnn::Convolution::AlgorithmBwdData algo =
+        ::musa::dnn::Convolution::AlgorithmBwdData::IMPLICIT_GEMM;
+    conv.GetRecommendBackwardDataAlgorithm(*h, algo, dxt, dyt, wt);
+    auto st = conv.RunBwdData(*h, dxt, dyt, wt, algo, make_maintainer(index));
+    return st == ::musa::dnn::Status::SUCCESS;
+}
+
+bool launch_bwd_filter(const Tensor& x, const Tensor& dy, const Geometry& g, const Tensor& dw) {
+    const int index = index_of(dw.device());
+    DeviceGuard guard(index);
+    auto* h = cxx_handle(index);
+    if (!h) return false;
+    ::musa::dnn::Tensor dwt, xt, dyt;
+    if (!make_nhwc_tensor(dw, &dwt) || !make_nhwc_tensor(x, &xt) || !make_nhwc_tensor(dy, &dyt)) {
+        return false;
+    }
+    ::musa::dnn::Convolution conv;
+    if (!configure_conv(g, dw.dtype(), &conv)) return false;
+    ::musa::dnn::Convolution::AlgorithmBwdFilter algo =
+        ::musa::dnn::Convolution::AlgorithmBwdFilter::IMPLICIT_GEMM;
+    conv.GetRecommendBackwardFilterAlgorithm(*h, algo, dwt, xt, dyt);
+    auto st = conv.RunBwdFilter(*h, dwt, xt, dyt, algo, make_maintainer(index));
+    return st == ::musa::dnn::Status::SUCCESS;
+}
+
+} // namespace cxx_nhwc
 
 // Whether the card can add ``bias`` to a result with ``channels`` channels.
 bool bias_matches(const Tensor* bias, int64_t channels, const Tensor& like) {
@@ -284,9 +641,21 @@ std::optional<Tensor> conv_forward_core(const Tensor& input, const Tensor& weigh
     }
     if (!bias_matches(bias, y_sizes[1], input)) return std::nullopt;
 
+    const bool use_nhwc = is_channels_last(input);
+    if (use_nhwc) {
+        Tensor y = empty_channels_last_on(y_sizes, input.dtype(), index);
+        if (y.numel() == 0) return y;
+        Tensor w_nhwc = to_channels_last_on_device(weight);
+        if (cxx_nhwc::launch_fwd(input, w_nhwc, g, y)) {
+            if (bias != nullptr) add_channel_bias(y, contiguous_on_device(*bias));
+            return y;
+        }
+    }
+
     Tensor y = empty_on(y_sizes, input.dtype(), index);
     if (y.numel() > 0) {
-        if (!launch_forward(contiguous_on_device(input), contiguous_on_device(weight), g, y)) {
+        if (!launch_forward(contiguous_on_device(input), contiguous_on_device(weight), g, y,
+                            /*is_nhwc=*/false)) {
             return std::nullopt;
         }
         if (bias != nullptr) add_channel_bias(y, contiguous_on_device(*bias));
@@ -297,10 +666,22 @@ std::optional<Tensor> conv_forward_core(const Tensor& input, const Tensor& weigh
 std::optional<Tensor> grad_input_core(const Tensor& grad_output, const Tensor& input,
                                       const Tensor& weight, const Geometry& g) {
     const int index = index_of(input.device());
+    const bool use_nhwc = is_channels_last(input) || is_channels_last(grad_output);
+    if (use_nhwc) {
+        Tensor dx = empty_channels_last_on(input.sizes().vec(), input.dtype(), index);
+        if (dx.numel() == 0) return dx;
+        dx.zero_();
+        Tensor dy_nhwc = to_channels_last_on_device(grad_output);
+        Tensor w_nhwc = to_channels_last_on_device(weight);
+        if (cxx_nhwc::launch_bwd_data(w_nhwc, dy_nhwc, g, dx)) {
+            return dx;
+        }
+    }
     Tensor dx = empty_on(input.sizes().vec(), input.dtype(), index);
     if (dx.numel() == 0) return dx;
     dx.zero_();
-    if (!launch_bwd_data(contiguous_on_device(weight), contiguous_on_device(grad_output), g, dx)) {
+    if (!launch_bwd_data(contiguous_on_device(weight), contiguous_on_device(grad_output), g, dx,
+                         /*is_nhwc=*/false)) {
         return std::nullopt;
     }
     return dx;
@@ -309,11 +690,22 @@ std::optional<Tensor> grad_input_core(const Tensor& grad_output, const Tensor& i
 std::optional<Tensor> grad_weight_core(const Tensor& grad_output, const Tensor& input,
                                        const Tensor& weight, const Geometry& g) {
     const int index = index_of(input.device());
+    const bool use_nhwc = is_channels_last(input) || is_channels_last(grad_output);
+    if (use_nhwc) {
+        Tensor dw = empty_channels_last_on(weight.sizes().vec(), input.dtype(), index);
+        if (dw.numel() == 0) return dw;
+        dw.zero_();
+        Tensor x_nhwc = to_channels_last_on_device(input);
+        Tensor dy_nhwc = to_channels_last_on_device(grad_output);
+        if (cxx_nhwc::launch_bwd_filter(x_nhwc, dy_nhwc, g, dw)) {
+            return is_channels_last(weight) ? dw : contiguous_on_device(dw);
+        }
+    }
     Tensor dw = empty_on(weight.sizes().vec(), input.dtype(), index);
     if (dw.numel() == 0) return dw;
     dw.zero_();
-    if (!launch_bwd_filter(contiguous_on_device(input), contiguous_on_device(grad_output), g,
-                           dw)) {
+    if (!launch_bwd_filter(contiguous_on_device(input), contiguous_on_device(grad_output), g, dw,
+                           /*is_nhwc=*/false)) {
         return std::nullopt;
     }
     return dw;
@@ -824,6 +1216,120 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSADnnKernels) {
            static_cast<sig::conv_transpose2d_grad_bias*>(&conv_transpose2d_grad_bias_kernel));
     m.impl("conv_transpose3d_grad_bias",
            static_cast<sig::conv_transpose3d_grad_bias*>(&conv_transpose3d_grad_bias_kernel));
+}
+
+extern "C" int tp_musa_conv2d_fused_algo(
+    int device_index, int dtype_code, int is_nhwc, int algo_id, int act_mode, double act_alpha,
+    int64_t n, int64_t c_in, int64_t h_in, int64_t w_in, int64_t c_out, int64_t kh, int64_t kw,
+    int64_t h_out, int64_t w_out, int pad_h, int pad_w, int str_h, int str_w, int dil_h, int dil_w,
+    int groups, uintptr_t x_ptr, uintptr_t w_ptr, uintptr_t bias_ptr, uintptr_t add_ptr,
+    uintptr_t y_ptr) {
+    if (n <= 0 || c_in <= 0 || h_in <= 0 || w_in <= 0 || c_out <= 0 || h_out <= 0 || w_out <= 0) {
+        return 0;
+    }
+    ::musa::dnn::Tensor::Type ty{};
+    DType tp_dt = DType::Float32;
+    if (dtype_code == 0) {
+        ty = ::musa::dnn::Tensor::Type::FLOAT;
+        tp_dt = DType::Float32;
+    } else if (dtype_code == 1) {
+        ty = ::musa::dnn::Tensor::Type::HALF;
+        tp_dt = DType::Float16;
+    } else if (dtype_code == 2) {
+        ty = ::musa::dnn::Tensor::Type::BFLOAT16;
+        tp_dt = DType::BFloat16;
+    } else {
+        return -1;
+    }
+
+    DeviceGuard guard(device_index);
+    auto* h = cxx_nhwc::cxx_handle(device_index);
+    if (!h) return -1;
+
+    const auto fmt = is_nhwc ? ::musa::dnn::Tensor::Format::NHWC
+                             : ::musa::dnn::Tensor::Format::NCHW;
+    ::musa::dnn::Tensor xt, wt, yt, bt, addt;
+    xt.SetType(ty);
+    wt.SetType(ty);
+    yt.SetType(ty);
+    xt.SetFormat(fmt);
+    wt.SetFormat(fmt);
+    yt.SetFormat(fmt);
+    if (is_nhwc) {
+        xt.SetNdInfo({n, h_in, w_in, c_in});
+        wt.SetNdInfo({c_out, kh, kw, c_in / groups});
+        yt.SetNdInfo({n, h_out, w_out, c_out});
+    } else {
+        xt.SetNdInfo({n, c_in, h_in, w_in});
+        wt.SetNdInfo({c_out, c_in / groups, kh, kw});
+        yt.SetNdInfo({n, c_out, h_out, w_out});
+    }
+    xt.SetAddr(reinterpret_cast<void*>(x_ptr));
+    wt.SetAddr(reinterpret_cast<void*>(w_ptr));
+    yt.SetAddr(reinterpret_cast<void*>(y_ptr));
+
+    ::musa::dnn::Convolution conv;
+    int pads[2] = {pad_h, pad_w};
+    int strs[2] = {str_h, str_w};
+    int dils[2] = {dil_h, dil_w};
+    if (conv.SetNdInfo(2, pads, strs, dils) != ::musa::dnn::Status::SUCCESS) return -1;
+    if (conv.SetGroups(groups) != ::musa::dnn::Status::SUCCESS) return -1;
+    const bool use_tensor = (tp_dt != DType::Float32) || allow_tf32_dnn();
+    conv.SetComputeMode(use_tensor ? ::musa::dnn::Convolution::ComputeMode::TENSOR
+                                   : ::musa::dnn::Convolution::ComputeMode::SCALAR);
+
+    ::musa::dnn::Convolution::Algorithm algo = ::musa::dnn::Convolution::Algorithm::IMPLICIT_GEMM;
+    if (algo_id < 0) {
+        conv.GetRecommendForwardAlgorithm(*h, algo, yt, xt, wt);
+    } else if (algo_id >= 0 && algo_id <= 3) {
+        algo = static_cast<::musa::dnn::Convolution::Algorithm>(algo_id);
+    } else {
+        return -1;
+    }
+
+    auto maintainer = cxx_nhwc::make_maintainer(device_index);
+    if (bias_ptr == 0 && add_ptr == 0 && act_mode == 0) {
+        auto st = conv.Run(*h, yt, xt, wt, algo, maintainer);
+        return st == ::musa::dnn::Status::SUCCESS ? 0 : -1;
+    }
+
+    if (bias_ptr != 0) {
+        bt.SetType(ty);
+        bt.SetNdInfo({c_out});
+        bt.SetAddr(reinterpret_cast<void*>(bias_ptr));
+    }
+    if (add_ptr != 0) {
+        addt.SetType(ty);
+        addt.SetFormat(fmt);
+        if (is_nhwc) {
+            addt.SetNdInfo({n, h_out, w_out, c_out});
+        } else {
+            addt.SetNdInfo({n, c_out, h_out, w_out});
+        }
+        addt.SetAddr(reinterpret_cast<void*>(add_ptr));
+    }
+
+    ::musa::dnn::Convolution::FusedActivationDesc act;
+    using Mode = ::musa::dnn::Convolution::FusedActivationDesc::Mode;
+    switch (act_mode) {
+        case 0: act.SetMode(Mode::IDENTITY); break;
+        case 1: act.SetMode(Mode::RELU); break;
+        case 2: act.SetMode(Mode::SIGMOID); break;
+        case 3: act.SetMode(Mode::TANH); break;
+        case 4:
+            act.SetMode(Mode::ELU);
+            act.SetCoef(act_alpha, 0.0, 0.0);
+            break;
+        case 5: act.SetMode(Mode::HARD_SWISH); break;
+        case 6: act.SetMode(Mode::SILU); break;
+        case 7:
+            act.SetMode(Mode::LEAKY_RELU);
+            act.SetCoef(act_alpha, 0.0, 0.0);
+            break;
+        default: return -1;
+    }
+    auto st = conv.RunFusion(*h, yt, xt, wt, bt, addt, act, algo, maintainer);
+    return st == ::musa::dnn::Status::SUCCESS ? 0 : -1;
 }
 
 } // namespace musa

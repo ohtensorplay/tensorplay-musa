@@ -212,6 +212,253 @@ __global__ void softmax_kernel(const void* src, void* dst, int64_t rows, int64_t
     }
 }
 
+// ---------------------------------------------------------------------------
+// Arbitrary-dim softmax / log_softmax and fused softmax backward
+// ---------------------------------------------------------------------------
+
+template <typename T>
+__global__ void softmax_dim_kernel(const void* src, void* dst, int64_t outer, int64_t dim_sz,
+                                   int64_t inner, int log_softmax) {
+    const int64_t total_slices = outer * inner;
+    for (int64_t slice = blockIdx.x; slice < total_slices; slice += gridDim.x) {
+        const int64_t o = slice / inner;
+        const int64_t i = slice - o * inner;
+        const int64_t base = o * dim_sz * inner + i;
+        float max_v = -INFINITY;
+        for (int64_t d = threadIdx.x; d < dim_sz; d += blockDim.x) {
+            max_v = fmax_nan(max_v, load_float<T>(src, base + d * inner));
+        }
+        max_v = block_reduce<kBlock>(max_v, RED_MAX);
+        float sum = 0.0f;
+        for (int64_t d = threadIdx.x; d < dim_sz; d += blockDim.x) {
+            sum += expf(load_float<T>(src, base + d * inner) - max_v);
+        }
+        sum = block_reduce<kBlock>(sum, RED_SUM);
+        const float log_sum = logf(sum);
+        for (int64_t d = threadIdx.x; d < dim_sz; d += blockDim.x) {
+            const float shifted = load_float<T>(src, base + d * inner) - max_v;
+            const float out = log_softmax ? (shifted - log_sum) : (expf(shifted) / sum);
+            store_float<T>(dst, base + d * inner, out);
+        }
+    }
+}
+
+template <typename T>
+__global__ void softmax_bwd_kernel(const void* grad_out, const void* output, void* grad_in,
+                                   int64_t outer, int64_t dim_sz, int64_t inner,
+                                   int log_softmax) {
+    const int64_t total_slices = outer * inner;
+    for (int64_t slice = blockIdx.x; slice < total_slices; slice += gridDim.x) {
+        const int64_t o = slice / inner;
+        const int64_t i = slice - o * inner;
+        const int64_t base = o * dim_sz * inner + i;
+        float sum = 0.0f;
+        for (int64_t d = threadIdx.x; d < dim_sz; d += blockDim.x) {
+            const float go = load_float<T>(grad_out, base + d * inner);
+            if (log_softmax) {
+                sum += go;
+            } else {
+                sum += go * load_float<T>(output, base + d * inner);
+            }
+        }
+        sum = block_reduce<kBlock>(sum, RED_SUM);
+        for (int64_t d = threadIdx.x; d < dim_sz; d += blockDim.x) {
+            const float go = load_float<T>(grad_out, base + d * inner);
+            const float y = load_float<T>(output, base + d * inner);
+            const float dx = log_softmax ? (go - expf(y) * sum) : (y * (go - sum));
+            store_float<T>(grad_in, base + d * inner, dx);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact int64_t integer & boolean reductions (sum, prod, max, min, any, all)
+// ---------------------------------------------------------------------------
+
+constexpr int RED_ANY = 5;
+constexpr int RED_ALL = 6;
+
+__device__ __forceinline__ int64_t load_any_i64(const void* p, int dtype, int64_t idx) {
+    switch (dtype) {
+        case I64: return static_cast<const int64_t*>(p)[idx];
+        case I32: return static_cast<int64_t>(static_cast<const int32_t*>(p)[idx]);
+        case I16: return static_cast<int64_t>(static_cast<const int16_t*>(p)[idx]);
+        case I8: return static_cast<int64_t>(static_cast<const int8_t*>(p)[idx]);
+        case U8: return static_cast<int64_t>(static_cast<const uint8_t*>(p)[idx]);
+        case BOOL: return static_cast<const bool*>(p)[idx] ? 1 : 0;
+        case F32: return static_cast<const float*>(p)[idx] != 0.0f ? 1 : 0;
+        case F64: return static_cast<const double*>(p)[idx] != 0.0 ? 1 : 0;
+        case F16: return __half2float(static_cast<const __half*>(p)[idx]) != 0.0f ? 1 : 0;
+        case BF16:
+            return __bfloat162float(static_cast<const __mt_bfloat16*>(p)[idx]) != 0.0f ? 1 : 0;
+        default: return 0;
+    }
+}
+
+__device__ __forceinline__ void store_i64(void* p, int dtype, int64_t idx, int64_t v) {
+    switch (dtype) {
+        case I64: static_cast<int64_t*>(p)[idx] = v; break;
+        case I32: static_cast<int32_t*>(p)[idx] = static_cast<int32_t>(v); break;
+        case I16: static_cast<int16_t*>(p)[idx] = static_cast<int16_t>(v); break;
+        case I8: static_cast<int8_t*>(p)[idx] = static_cast<int8_t>(v); break;
+        case U8: static_cast<uint8_t*>(p)[idx] = static_cast<uint8_t>(v); break;
+        case BOOL: static_cast<bool*>(p)[idx] = (v != 0); break;
+        default: break;
+    }
+}
+
+__device__ __forceinline__ int64_t int_reduce_init(int op) {
+    if (op == RED_MAX) return INT64_MIN;
+    if (op == RED_MIN) return INT64_MAX;
+    if (op == RED_PROD || op == RED_ALL) return 1;
+    return 0;
+}
+
+__device__ __forceinline__ int64_t int_reduce_step(int op, int64_t a, int64_t b) {
+    switch (op) {
+        case RED_SUM: return a + b;
+        case RED_PROD: return a * b;
+        case RED_MAX: return a > b ? a : b;
+        case RED_MIN: return a < b ? a : b;
+        case RED_ANY: return (a != 0 || b != 0) ? 1 : 0;
+        case RED_ALL: return (a != 0 && b != 0) ? 1 : 0;
+        default: return a + b;
+    }
+}
+
+__device__ __forceinline__ int64_t block_reduce_i64(int64_t val, int op) {
+    __shared__ int64_t shared[kBlock];
+    const int tid = threadIdx.x;
+    shared[tid] = val;
+    __syncthreads();
+    for (int offset = kBlock / 2; offset > 0; offset >>= 1) {
+        if (tid < offset) shared[tid] = int_reduce_step(op, shared[tid], shared[tid + offset]);
+        __syncthreads();
+    }
+    return shared[0];
+}
+
+__global__ void reduce_dim_int_kernel(const void* src, void* dst, int src_dtype, int dst_dtype,
+                                      int64_t outer, int64_t reduce, int64_t inner, int op) {
+    const int64_t rows = outer * inner;
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t o = row / inner;
+        const int64_t i = row - o * inner;
+        const int64_t base = o * reduce * inner + i;
+        int64_t acc = int_reduce_init(op);
+        for (int64_t k = threadIdx.x; k < reduce; k += blockDim.x) {
+            int64_t v = load_any_i64(src, src_dtype, base + k * inner);
+            if (op == RED_ANY || op == RED_ALL) v = (v != 0) ? 1 : 0;
+            acc = int_reduce_step(op, acc, v);
+        }
+        acc = block_reduce_i64(acc, op);
+        if (threadIdx.x == 0) store_i64(dst, dst_dtype, row, acc);
+    }
+}
+
+__global__ void reduce_partial_int_kernel(const void* src, int64_t* partial, int src_dtype,
+                                          int64_t n, int op) {
+    int64_t acc = int_reduce_init(op);
+    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += step) {
+        int64_t v = load_any_i64(src, src_dtype, i);
+        if (op == RED_ANY || op == RED_ALL) v = (v != 0) ? 1 : 0;
+        acc = int_reduce_step(op, acc, v);
+    }
+    acc = block_reduce_i64(acc, op);
+    if (threadIdx.x == 0) partial[blockIdx.x] = acc;
+}
+
+__global__ void reduce_finish_int_kernel(const int64_t* partial, int count, void* dst,
+                                         int dst_dtype, int op) {
+    int64_t acc = int_reduce_init(op);
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        acc = int_reduce_step(op, acc, partial[i]);
+    }
+    acc = block_reduce_i64(acc, op);
+    if (threadIdx.x == 0) store_i64(dst, dst_dtype, 0, acc);
+}
+
+// ---------------------------------------------------------------------------
+// Single-pass Fused LayerNorm Forward + Backward
+// ---------------------------------------------------------------------------
+
+template <typename T, typename P>
+__global__ void layer_norm_fwd_kernel(const T* __restrict__ x, const P* __restrict__ w,
+                                      const P* __restrict__ b, T* __restrict__ y,
+                                      float* __restrict__ mean_out, float* __restrict__ rstd_out,
+                                      int64_t rows, int64_t cols, float eps) {
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const T* xr = x + row * cols;
+        T* yr = y + row * cols;
+        float sum = 0.0f;
+        for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
+            sum += Scalar<T>::to_float(Scalar<T>::load(xr + c));
+        }
+        const float m = block_reduce<kBlock>(sum, RED_SUM) / static_cast<float>(cols);
+        float sq = 0.0f;
+        for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
+            const float d = Scalar<T>::to_float(Scalar<T>::load(xr + c)) - m;
+            sq += d * d;
+        }
+        const float inv = rsqrtf(block_reduce<kBlock>(sq, RED_SUM) / static_cast<float>(cols) + eps);
+        if (threadIdx.x == 0) {
+            if (mean_out != nullptr) mean_out[row] = m;
+            if (rstd_out != nullptr) rstd_out[row] = inv;
+        }
+        for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
+            float v = (Scalar<T>::to_float(Scalar<T>::load(xr + c)) - m) * inv;
+            if (w != nullptr) v *= Scalar<P>::to_float(Scalar<P>::load(w + c));
+            if (b != nullptr) v += Scalar<P>::to_float(Scalar<P>::load(b + c));
+            Scalar<T>::store(yr + c, Scalar<T>::from(v));
+        }
+    }
+}
+
+template <typename T, typename P>
+__global__ void layer_norm_bwd_kernel(const T* __restrict__ dy, const T* __restrict__ x,
+                                      const float* __restrict__ mean,
+                                      const float* __restrict__ rstd, const P* __restrict__ w,
+                                      T* __restrict__ dx, float* __restrict__ dw_f32,
+                                      float* __restrict__ db_f32, int64_t rows, int64_t cols,
+                                      int need_dx, int need_dw, int need_db) {
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const T* dyr = dy + row * cols;
+        const T* xr = x + row * cols;
+        const float m = mean[row];
+        const float inv = rstd[row];
+
+        float s_dy = 0.0f;
+        float s_dy_xhat = 0.0f;
+        if (need_dx) {
+            for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
+                float g = Scalar<T>::to_float(Scalar<T>::load(dyr + c));
+                if (w != nullptr) g *= Scalar<P>::to_float(Scalar<P>::load(w + c));
+                const float xhat = (Scalar<T>::to_float(Scalar<T>::load(xr + c)) - m) * inv;
+                s_dy += g;
+                s_dy_xhat += g * xhat;
+            }
+            s_dy = block_reduce<kBlock>(s_dy, RED_SUM);
+            s_dy_xhat = block_reduce<kBlock>(s_dy_xhat, RED_SUM);
+        }
+        const float inv_cols = 1.0f / static_cast<float>(cols);
+        T* dxr = need_dx ? (dx + row * cols) : nullptr;
+        for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
+            const float g_raw = Scalar<T>::to_float(Scalar<T>::load(dyr + c));
+            const float xhat = (Scalar<T>::to_float(Scalar<T>::load(xr + c)) - m) * inv;
+            if (need_dx) {
+                const float g = w != nullptr ? g_raw * Scalar<P>::to_float(Scalar<P>::load(w + c))
+                                             : g_raw;
+                const float res = inv * (g - (s_dy + xhat * s_dy_xhat) * inv_cols);
+                Scalar<T>::store(dxr + c, Scalar<T>::from(res));
+            }
+            if (need_dw && dw_f32 != nullptr) atomicAdd(&dw_f32[c], g_raw * xhat);
+            if (need_db && db_f32 != nullptr) atomicAdd(&db_f32[c], g_raw);
+        }
+    }
+}
+
 } // namespace tpm
 
 using namespace tpm;
@@ -414,4 +661,133 @@ extern "C" int tp_musa_softmax(const void* src, void* dst, int dtype, int64_t ro
         default: return 1;
     }
     return static_cast<int>(musaGetLastError());
+}
+
+extern "C" int tp_musa_softmax_dim(const void* src, void* dst, int dtype, int64_t outer,
+                                   int64_t dim_sz, int64_t inner, int log_softmax,
+                                   musaStream_t s) {
+    if (outer * dim_sz * inner == 0) return 0;
+    const int64_t slices = outer * inner;
+    const int grid = static_cast<int>(slices < 4096 ? slices : 4096);
+    switch (dtype) {
+        case F32:
+            softmax_dim_kernel<float><<<grid, kBlock, 0, s>>>(src, dst, outer, dim_sz, inner,
+                                                              log_softmax);
+            break;
+        case F64:
+            softmax_dim_kernel<double><<<grid, kBlock, 0, s>>>(src, dst, outer, dim_sz, inner,
+                                                               log_softmax);
+            break;
+        case F16:
+            softmax_dim_kernel<__half><<<grid, kBlock, 0, s>>>(src, dst, outer, dim_sz, inner,
+                                                               log_softmax);
+            break;
+        case BF16:
+            softmax_dim_kernel<__mt_bfloat16><<<grid, kBlock, 0, s>>>(src, dst, outer, dim_sz,
+                                                                      inner, log_softmax);
+            break;
+        default: return 1;
+    }
+    return static_cast<int>(musaGetLastError());
+}
+
+extern "C" int tp_musa_reduce_dim_int(const void* src, void* dst, int src_dtype, int dst_dtype,
+                                      int64_t outer, int64_t reduce, int64_t inner, int op,
+                                      musaStream_t s) {
+    if (outer * reduce * inner == 0) return 0;
+    const int64_t rows = outer * inner;
+    const int grid = static_cast<int>(rows < 4096 ? rows : 4096);
+    reduce_dim_int_kernel<<<grid, kBlock, 0, s>>>(src, dst, src_dtype, dst_dtype, outer, reduce,
+                                                  inner, op);
+    return static_cast<int>(musaGetLastError());
+}
+
+extern "C" int tp_musa_reduce_all_int(const void* src, void* dst, void* workspace, int src_dtype,
+                                      int dst_dtype, int64_t n, int op, musaStream_t s) {
+    if (n == 0) return 0;
+    const int grid = 1024;
+    reduce_partial_int_kernel<<<grid, kBlock, 0, s>>>(src, static_cast<int64_t*>(workspace),
+                                                      src_dtype, n, op);
+    reduce_finish_int_kernel<<<1, kBlock, 0, s>>>(static_cast<const int64_t*>(workspace), grid,
+                                                  dst, dst_dtype, op);
+    return static_cast<int>(musaGetLastError());
+}
+
+extern "C" int tp_musa_layer_norm_fwd(const void* x, const void* w, const void* b, void* y,
+                                      float* mean, float* rstd, int dtype, int param_dtype,
+                                      int64_t rows, int64_t cols, float eps, musaStream_t s) {
+    if (rows <= 0 || cols <= 0) return 0;
+    const int grid = static_cast<int>(rows < 4096 ? rows : 4096);
+    auto dispatch_p = [&](auto tag) -> int {
+        using T = decltype(tag);
+        switch (param_dtype) {
+            case F32:
+                layer_norm_fwd_kernel<T, float><<<grid, kBlock, 0, s>>>(
+                    static_cast<const T*>(x), static_cast<const float*>(w),
+                    static_cast<const float*>(b), static_cast<T*>(y), mean, rstd, rows, cols, eps);
+                return 0;
+            case F16:
+                layer_norm_fwd_kernel<T, __half><<<grid, kBlock, 0, s>>>(
+                    static_cast<const T*>(x), static_cast<const __half*>(w),
+                    static_cast<const __half*>(b), static_cast<T*>(y), mean, rstd, rows, cols,
+                    eps);
+                return 0;
+            case BF16:
+                layer_norm_fwd_kernel<T, __mt_bfloat16><<<grid, kBlock, 0, s>>>(
+                    static_cast<const T*>(x), static_cast<const __mt_bfloat16*>(w),
+                    static_cast<const __mt_bfloat16*>(b), static_cast<T*>(y), mean, rstd, rows,
+                    cols, eps);
+                return 0;
+            default: return 1;
+        }
+    };
+    int rc = 1;
+    switch (dtype) {
+        case F32: rc = dispatch_p(float{}); break;
+        case F16: rc = dispatch_p(__half{}); break;
+        case BF16: rc = dispatch_p(__mt_bfloat16{}); break;
+        default: return 1;
+    }
+    return rc == 0 ? static_cast<int>(musaGetLastError()) : rc;
+}
+
+extern "C" int tp_musa_layer_norm_bwd(const void* dy, const void* x, const float* mean,
+                                      const float* rstd, const void* w, void* dx, float* dw_f32,
+                                      float* db_f32, int dtype, int param_dtype, int64_t rows,
+                                      int64_t cols, int need_dx, int need_dw, int need_db,
+                                      musaStream_t s) {
+    if (rows <= 0 || cols <= 0) return 0;
+    const int grid = static_cast<int>(rows < 4096 ? rows : 4096);
+    auto dispatch_p = [&](auto tag) -> int {
+        using T = decltype(tag);
+        switch (param_dtype) {
+            case F32:
+                layer_norm_bwd_kernel<T, float><<<grid, kBlock, 0, s>>>(
+                    static_cast<const T*>(dy), static_cast<const T*>(x), mean, rstd,
+                    static_cast<const float*>(w), static_cast<T*>(dx), dw_f32, db_f32, rows, cols,
+                    need_dx, need_dw, need_db);
+                return 0;
+            case F16:
+                layer_norm_bwd_kernel<T, __half><<<grid, kBlock, 0, s>>>(
+                    static_cast<const T*>(dy), static_cast<const T*>(x), mean, rstd,
+                    static_cast<const __half*>(w), static_cast<T*>(dx), dw_f32, db_f32, rows, cols,
+                    need_dx, need_dw, need_db);
+                return 0;
+            case BF16:
+                layer_norm_bwd_kernel<T, __mt_bfloat16><<<grid, kBlock, 0, s>>>(
+                    static_cast<const T*>(dy), static_cast<const T*>(x), mean, rstd,
+                    static_cast<const __mt_bfloat16*>(w), static_cast<T*>(dx), dw_f32, db_f32,
+                    rows, cols, need_dx, need_dw, need_db);
+                return 0;
+            default: return 1;
+        }
+    };
+    int rc = 1;
+    switch (dtype) {
+        case F32: rc = dispatch_p(float{}); break;
+        case F16: rc = dispatch_p(__half{}); break;
+        case BF16: rc = dispatch_p(__mt_bfloat16{}); break;
+        default: return 1;
+    }
+    return rc == 0 ? static_cast<int>(musaGetLastError()) : rc;
 }

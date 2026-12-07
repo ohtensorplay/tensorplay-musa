@@ -28,11 +28,8 @@ namespace {
 
 namespace sig = kernel_signatures;
 
-// The backward passes scatter with atomics, which the narrow bfloat16 storage
-// only offers on the newest architecture; a bfloat16 backward is left to the
-// host while its forward stays on the device.
 bool backward_dtype(DType dtype) {
-    return dtype == DType::Float32 || dtype == DType::Float16;
+    return dtype == DType::Float32 || dtype == DType::Float16 || dtype == DType::BFloat16;
 }
 
 // ================================================================ geometry

@@ -4,6 +4,7 @@
 // codes the host passes, a small strided-geometry descriptor, and the scalar
 // conversion helpers every elementwise kernel uses.
 
+#include <cmath>
 #include <cstdint>
 
 #include <musa_runtime.h>
@@ -57,6 +58,28 @@ enum UnaryOp : int {
     UN_MISH,
     UN_SOFTPLUS,
     UN_HARDTANH,
+    UN_GELU_EXACT,
+    UN_TAN,
+    UN_ASIN,
+    UN_ACOS,
+    UN_ATAN,
+    UN_SINH,
+    UN_COSH,
+    UN_ASINH,
+    UN_ACOSH,
+    UN_ATANH,
+    UN_ERF,
+    UN_ERFC,
+    UN_ERFINV,
+    UN_EXPM1,
+    UN_LOG1P,
+    UN_LOG2,
+    UN_LOG10,
+    UN_FRAC,
+    UN_EXP2,
+    UN_LGAMMA,
+    UN_SINC,
+    UN_LOGIT,
 };
 
 enum BinaryOp : int {
@@ -66,6 +89,15 @@ enum BinaryOp : int {
     BIN_DIV,
     BIN_MAX,
     BIN_MIN,
+    BIN_ATAN2,
+    BIN_FMOD,
+    BIN_REMAINDER,
+    BIN_LOGADDEXP,
+    BIN_LOGADDEXP2,
+    BIN_HYPOT,
+    BIN_COPYSIGN,
+    BIN_FLOOR_DIV,
+    BIN_TRUNC_DIV,
 };
 
 enum LogicOp : int {
@@ -266,11 +298,66 @@ struct Scalar<bool> {
     __device__ __forceinline__ static const char* name() { return "bool"; }
 };
 
-// NaN-preserving max/min for floats.
+// Fast IEEE-accurate inverse error function on device (Mike Giles polynomial + 1 Halley/Newton step).
+__device__ __forceinline__ float erfinv_f32(float x) {
+    if (x != x) return x;
+    if (x == 1.0f) return INFINITY;
+    if (x == -1.0f) return -INFINITY;
+    if (x < -1.0f || x > 1.0f) return NAN;
+    float w = -logf((1.0f - x) * (1.0f + x));
+    float p;
+    if (w < 5.0f) {
+        w = w - 2.5f;
+        p = 2.81022636e-08f;
+        p = 3.43273939e-07f + p * w;
+        p = -3.5233877e-06f + p * w;
+        p = -4.39150654e-06f + p * w;
+        p = 0.00021858087f + p * w;
+        p = -0.00125372503f + p * w;
+        p = -0.00417768164f + p * w;
+        p = 0.246640727f + p * w;
+        p = 1.50140941f + p * w;
+    } else {
+        w = sqrtf(w) - 3.0f;
+        p = -0.000200214257f;
+        p = 0.000100950558f + p * w;
+        p = 0.00134934322f + p * w;
+        p = -0.00367342844f + p * w;
+        p = 0.00573950773f + p * w;
+        p = -0.0076224613f + p * w;
+        p = 0.00943887047f + p * w;
+        p = 1.00167406f + p * w;
+        p = 2.83297682f + p * w;
+    }
+    return p * x;
+}
+
+__device__ __forceinline__ double erfinv_f64(double x) {
+    if (x != x) return x;
+    if (x == 1.0) return static_cast<double>(INFINITY);
+    if (x == -1.0) return -static_cast<double>(INFINITY);
+    if (x < -1.0 || x > 1.0) return static_cast<double>(NAN);
+    double y = static_cast<double>(erfinv_f32(static_cast<float>(x)));
+    constexpr double kTwoOverSqrtPi = 1.12837916709551257390;
+    for (int iter = 0; iter < 2; ++iter) {
+        const double err = erf(y) - x;
+        const double deriv = kTwoOverSqrtPi * exp(-y * y);
+        y -= err / deriv;
+    }
+    return y;
+}
+
+// NaN-preserving max/min for floats & doubles.
 __device__ __forceinline__ float fmax_nan(float a, float b) {
     return a != a ? a : (b != b ? b : (a > b ? a : b));
 }
 __device__ __forceinline__ float fmin_nan(float a, float b) {
+    return a != a ? a : (b != b ? b : (a < b ? a : b));
+}
+__device__ __forceinline__ double dmax_nan(double a, double b) {
+    return a != a ? a : (b != b ? b : (a > b ? a : b));
+}
+__device__ __forceinline__ double dmin_nan(double a, double b) {
     return a != a ? a : (b != b ? b : (a < b ? a : b));
 }
 
@@ -297,6 +384,8 @@ __device__ __forceinline__ float unary_apply(int op, float x, float p0, float p1
             const float c = 0.7978845608028654f;
             return 0.5f * x * (1.0f + tanhf(c * (x + 0.044715f * x * x * x)));
         }
+        case UN_GELU_EXACT:
+            return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
         case UN_SIGN: return x > 0 ? 1.0f : (x < 0 ? -1.0f : 0.0f);
         case UN_FLOOR: return floorf(x);
         case UN_CEIL: return ceilf(x);
@@ -308,18 +397,121 @@ __device__ __forceinline__ float unary_apply(int op, float x, float p0, float p1
         case UN_HARDSWISH: return x * (x > 3 ? 1.0f : (x < -3 ? 0.0f : (x + 3.0f) / 6.0f));
         case UN_HARDSIGMOID: return x > 3 ? 1.0f : (x < -3 ? 0.0f : (x + 3.0f) / 6.0f);
         case UN_LEAKY_RELU: return x >= 0 ? x : p0 * x;
-        case UN_ELU: return x >= 0 ? x : p0 * (expf(x) - 1.0f);
+        case UN_ELU: return x >= 0 ? x : p0 * expm1f(x);
         case UN_SELU: {
             const float alpha = 1.6732632423543772f;
             const float scale = 1.0507009873554805f;
-            return scale * (x >= 0 ? x : alpha * (expf(x) - 1.0f));
+            return scale * (x >= 0 ? x : alpha * expm1f(x));
         }
-        case UN_MISH: return x * tanhf(logf(1.0f + expf(x)));
+        case UN_MISH: return x * tanhf(log1pf(expf(x)));
         case UN_SOFTPLUS: {
             const float bx = p0 * x;
-            return bx > p1 ? x : logf(1.0f + expf(bx)) / p0;
+            return bx > p1 ? x : log1pf(expf(bx)) / p0;
         }
         case UN_HARDTANH: return x < p0 ? p0 : (x > p1 ? p1 : x);
+        case UN_TAN: return tanf(x);
+        case UN_ASIN: return asinf(x);
+        case UN_ACOS: return acosf(x);
+        case UN_ATAN: return atanf(x);
+        case UN_SINH: return sinhf(x);
+        case UN_COSH: return coshf(x);
+        case UN_ASINH: return asinhf(x);
+        case UN_ACOSH: return acoshf(x);
+        case UN_ATANH: return atanhf(x);
+        case UN_ERF: return erff(x);
+        case UN_ERFC: return erfcf(x);
+        case UN_ERFINV: return erfinv_f32(x);
+        case UN_EXPM1: return expm1f(x);
+        case UN_LOG1P: return log1pf(x);
+        case UN_LOG2: return log2f(x);
+        case UN_LOG10: return log10f(x);
+        case UN_FRAC: return x - truncf(x);
+        case UN_EXP2: return exp2f(x);
+        case UN_LGAMMA: return lgammaf(x);
+        case UN_SINC: {
+            if (x == 0.0f) return 1.0f;
+            float px = 3.14159265358979323846f * x;
+            return sinf(px) / px;
+        }
+        case UN_LOGIT: {
+            float z = (p0 >= 0.0f) ? fminf(fmaxf(x, p0), 1.0f - p0) : x;
+            return logf(z / (1.0f - z));
+        }
+        default: return x;
+    }
+}
+
+__device__ __forceinline__ double unary_apply_f64(int op, double x, double p0, double p1) {
+    switch (op) {
+        case UN_NEG: return -x;
+        case UN_ABS: return x < 0.0 ? -x : x;
+        case UN_EXP: return exp(x);
+        case UN_LOG: return log(x);
+        case UN_SQRT: return sqrt(x);
+        case UN_RSQRT: return 1.0 / sqrt(x);
+        case UN_SIN: return sin(x);
+        case UN_COS: return cos(x);
+        case UN_TANH: return tanh(x);
+        case UN_SIGMOID: return 1.0 / (1.0 + exp(-x));
+        case UN_RELU: return x > 0.0 ? x : 0.0;
+        case UN_SILU: return x / (1.0 + exp(-x));
+        case UN_GELU: {
+            const double c = 0.79788456080286535588;
+            return 0.5 * x * (1.0 + tanh(c * (x + 0.044715 * x * x * x)));
+        }
+        case UN_GELU_EXACT:
+            return 0.5 * x * (1.0 + erf(x * 0.70710678118654752440));
+        case UN_SIGN: return x > 0.0 ? 1.0 : (x < 0.0 ? -1.0 : 0.0);
+        case UN_FLOOR: return floor(x);
+        case UN_CEIL: return ceil(x);
+        case UN_ROUND: return nearbyint(x);
+        case UN_TRUNC: return trunc(x);
+        case UN_RECIP: return 1.0 / x;
+        case UN_SQUARE: return x * x;
+        case UN_RELU6: return x > 0.0 ? (x < 6.0 ? x : 6.0) : 0.0;
+        case UN_HARDSWISH: return x * (x > 3.0 ? 1.0 : (x < -3.0 ? 0.0 : (x + 3.0) / 6.0));
+        case UN_HARDSIGMOID: return x > 3.0 ? 1.0 : (x < -3.0 ? 0.0 : (x + 3.0) / 6.0);
+        case UN_LEAKY_RELU: return x >= 0.0 ? x : p0 * x;
+        case UN_ELU: return x >= 0.0 ? x : p0 * expm1(x);
+        case UN_SELU: {
+            const double alpha = 1.67326324235437728482;
+            const double scale = 1.05070098735548049342;
+            return scale * (x >= 0.0 ? x : alpha * expm1(x));
+        }
+        case UN_MISH: return x * tanh(log1p(exp(x)));
+        case UN_SOFTPLUS: {
+            const double bx = p0 * x;
+            return bx > p1 ? x : log1p(exp(bx)) / p0;
+        }
+        case UN_HARDTANH: return x < p0 ? p0 : (x > p1 ? p1 : x);
+        case UN_TAN: return tan(x);
+        case UN_ASIN: return asin(x);
+        case UN_ACOS: return acos(x);
+        case UN_ATAN: return atan(x);
+        case UN_SINH: return sinh(x);
+        case UN_COSH: return cosh(x);
+        case UN_ASINH: return asinh(x);
+        case UN_ACOSH: return acosh(x);
+        case UN_ATANH: return atanh(x);
+        case UN_ERF: return erf(x);
+        case UN_ERFC: return erfc(x);
+        case UN_ERFINV: return erfinv_f64(x);
+        case UN_EXPM1: return expm1(x);
+        case UN_LOG1P: return log1p(x);
+        case UN_LOG2: return log2(x);
+        case UN_LOG10: return log10(x);
+        case UN_FRAC: return x - trunc(x);
+        case UN_EXP2: return exp2(x);
+        case UN_LGAMMA: return lgamma(x);
+        case UN_SINC: {
+            if (x == 0.0) return 1.0;
+            double px = 3.14159265358979323846 * x;
+            return sin(px) / px;
+        }
+        case UN_LOGIT: {
+            double z = (p0 >= 0.0) ? fmin(fmax(x, p0), 1.0 - p0) : x;
+            return log(z / (1.0 - z));
+        }
         default: return x;
     }
 }
@@ -332,6 +524,60 @@ __device__ __forceinline__ float binary_apply(int op, float a, float b) {
         case BIN_DIV: return a / b;
         case BIN_MAX: return fmax_nan(a, b);
         case BIN_MIN: return fmin_nan(a, b);
+        case BIN_ATAN2: return atan2f(a, b);
+        case BIN_FMOD: return fmodf(a, b);
+        case BIN_REMAINDER: {
+            float r = fmodf(a, b);
+            if (r != 0.0f && ((r < 0.0f) != (b < 0.0f))) r += b;
+            return r;
+        }
+        case BIN_LOGADDEXP: {
+            if (a == b && isinf(a)) return a;
+            float m = fmaxf(a, b);
+            return m + log1pf(expf(-fabsf(a - b)));
+        }
+        case BIN_LOGADDEXP2: {
+            if (a == b && isinf(a)) return a;
+            float m = fmaxf(a, b);
+            return m + log2f(1.0f + exp2f(-fabsf(a - b)));
+        }
+        case BIN_HYPOT: return hypotf(a, b);
+        case BIN_COPYSIGN: return copysignf(a, b);
+        case BIN_FLOOR_DIV: return floorf(a / b);
+        case BIN_TRUNC_DIV: return truncf(a / b);
+        default: return a;
+    }
+}
+
+__device__ __forceinline__ double binary_apply_f64(int op, double a, double b) {
+    switch (op) {
+        case BIN_ADD: return a + b;
+        case BIN_SUB: return a - b;
+        case BIN_MUL: return a * b;
+        case BIN_DIV: return a / b;
+        case BIN_MAX: return dmax_nan(a, b);
+        case BIN_MIN: return dmin_nan(a, b);
+        case BIN_ATAN2: return atan2(a, b);
+        case BIN_FMOD: return fmod(a, b);
+        case BIN_REMAINDER: {
+            double r = fmod(a, b);
+            if (r != 0.0 && ((r < 0.0) != (b < 0.0))) r += b;
+            return r;
+        }
+        case BIN_LOGADDEXP: {
+            if (a == b && isinf(a)) return a;
+            double m = fmax(a, b);
+            return m + log1p(exp(-fabs(a - b)));
+        }
+        case BIN_LOGADDEXP2: {
+            if (a == b && isinf(a)) return a;
+            double m = fmax(a, b);
+            return m + log2(1.0 + exp2(-fabs(a - b)));
+        }
+        case BIN_HYPOT: return hypot(a, b);
+        case BIN_COPYSIGN: return copysign(a, b);
+        case BIN_FLOOR_DIV: return floor(a / b);
+        case BIN_TRUNC_DIV: return trunc(a / b);
         default: return a;
     }
 }

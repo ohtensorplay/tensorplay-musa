@@ -78,6 +78,63 @@ __global__ void fill_kernel<bool>(void* dst, FillValue value, int64_t n) {
     }
 }
 
+// Shared-memory 32x32 (+1 bank-conflict-free) tiled transpose for batched 2D
+// contiguous-output transposes: src has shape [B, cols, rows] (read coalesced)
+// and dst has shape [B, rows, cols] (written coalesced).
+template <typename T>
+__global__ void transpose_tiled_kernel(const T* __restrict__ src, T* __restrict__ dst,
+                                       int64_t batches, int64_t rows, int64_t cols) {
+    __shared__ T tile[32][33];
+    const int64_t b = blockIdx.z;
+    if (b >= batches) return;
+    const int64_t bx = static_cast<int64_t>(blockIdx.x) * 32;
+    const int64_t by = static_cast<int64_t>(blockIdx.y) * 32;
+    const T* s_base = src + b * rows * cols;
+    T* d_base = dst + b * rows * cols;
+
+    // Coalesced read from src[by + j, bx + tx] where src has stride (rows, 1) -> [cols, rows]
+    const int64_t sx = bx + threadIdx.x;
+    for (int j = 0; j < 32; j += 8) {
+        const int64_t sy = by + threadIdx.y + j;
+        if (sx < rows && sy < cols) {
+            tile[threadIdx.y + j][threadIdx.x] = s_base[sy * rows + sx];
+        }
+    }
+    __syncthreads();
+
+    // Coalesced write to dst[bx + j, by + tx] where dst has shape [rows, cols]
+    const int64_t dx = by + threadIdx.x;
+    for (int j = 0; j < 32; j += 8) {
+        const int64_t dy = bx + threadIdx.y + j;
+        if (dy < rows && dx < cols) {
+            d_base[dy * cols + dx] = tile[threadIdx.x][threadIdx.y + j];
+        }
+    }
+}
+
+inline bool is_batched_transpose_2d(const Geo& g, int64_t* batches, int64_t* rows, int64_t* cols) {
+    if (g.nd < 2) return false;
+    const int r = g.nd - 2;
+    const int c = g.nd - 1;
+    const int64_t R = g.sizes[r];
+    const int64_t C = g.sizes[c];
+    if (R < 32 || C < 32) return false;
+    if (g.c_stride[c] != 1 || g.c_stride[r] != C) return false;
+    if (g.a_stride[r] != 1 || g.a_stride[c] != R) return false;
+    int64_t expected = R * C;
+    int64_t b = 1;
+    for (int d = r - 1; d >= 0; --d) {
+        if (g.c_stride[d] != expected || g.a_stride[d] != expected) return false;
+        b *= g.sizes[d];
+        expected *= g.sizes[d];
+    }
+    if (b > 65535) return false;
+    *batches = b;
+    *rows = R;
+    *cols = C;
+    return true;
+}
+
 template <typename T>
 __global__ void copy_strided_kernel(Geo g, void* dst, const void* src) {
     const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
@@ -156,6 +213,32 @@ extern "C" int tp_musa_fill(void* dst, int dtype, double f, int64_t i, int64_t n
 extern "C" int tp_musa_copy_strided(void* dst, const void* src, int dtype, Geo g,
                                     musaStream_t s) {
     if (g.n == 0) return 0;
+    int64_t tb = 0, tr = 0, tc = 0;
+    if (is_batched_transpose_2d(g, &tb, &tr, &tc)) {
+        dim3 block(32, 8, 1);
+        dim3 grid(static_cast<unsigned>((tr + 31) / 32), static_cast<unsigned>((tc + 31) / 32),
+                  static_cast<unsigned>(tb));
+        switch (dtype) {
+            case F32:
+            case I32:
+                transpose_tiled_kernel<uint32_t><<<grid, block, 0, s>>>(
+                    static_cast<const uint32_t*>(src), static_cast<uint32_t*>(dst), tb, tr, tc);
+                return static_cast<int>(musaGetLastError());
+            case F16:
+            case BF16:
+            case I16:
+                transpose_tiled_kernel<uint16_t><<<grid, block, 0, s>>>(
+                    static_cast<const uint16_t*>(src), static_cast<uint16_t*>(dst), tb, tr, tc);
+                return static_cast<int>(musaGetLastError());
+            case F64:
+            case I64:
+                transpose_tiled_kernel<uint64_t><<<grid, block, 0, s>>>(
+                    static_cast<const uint64_t*>(src), static_cast<uint64_t*>(dst), tb, tr, tc);
+                return static_cast<int>(musaGetLastError());
+            default:
+                break;
+        }
+    }
     const int block = 256;
     const int grid = static_cast<int>((g.n + block - 1) / block < 4096
                                           ? (g.n + block - 1) / block

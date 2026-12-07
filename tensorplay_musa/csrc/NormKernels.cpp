@@ -19,6 +19,7 @@
 #include "Dispatcher.h"
 #include "LocalDispatchKeySet.h"
 #include "MusaKernels.h"
+#include "Mudnn.h"
 #include "tensorplay/ops/KernelSignatures.h"
 
 namespace tensorplay {
@@ -179,7 +180,7 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> batch_norm_forward(
     const Tensor b = param_f32(bias, channels, index, 0.0).reshape(shaped);
     const Tensor alpha = invstd.mul(w);
     const Tensor beta = b.sub(mean.mul(alpha));
-    const Tensor out = contiguous_on_device(to_dtype(xf.mul(alpha).add(beta), input.dtype()));
+    Tensor out = contiguous_on_device(to_dtype(xf.mul(alpha).add(beta), input.dtype()));
 
     Tensor save_mean, save_invstd;
     if (training) {
@@ -200,7 +201,13 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> batch_norm_forward(
         save_mean = empty_on({0}, DType::Float32, index);
         save_invstd = empty_on({0}, DType::Float32, index);
     }
-    return std::make_tuple(out, save_mean, save_invstd);
+    Tensor out_ret = out;
+    if (is_channels_last_2d(input)) {
+        out_ret = out.contiguous(static_cast<int64_t>(MemoryFormat::ChannelsLast));
+    } else if (is_channels_last_3d(input)) {
+        out_ret = out.contiguous(static_cast<int64_t>(MemoryFormat::ChannelsLast3d));
+    }
+    return std::make_tuple(out_ret, save_mean, save_invstd);
 }
 
 // ================================================================ backward
@@ -310,6 +317,13 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> batch_norm_backward(
         const DType dt = has_weight ? weight->dtype() : DType::Float32;
         grad_bias = contiguous_on_device(to_dtype(sum_flat, dt));
     }
+    if (grad_input.defined()) {
+        if (is_channels_last_2d(input)) {
+            grad_input = grad_input.contiguous(static_cast<int64_t>(MemoryFormat::ChannelsLast));
+        } else if (is_channels_last_3d(input)) {
+            grad_input = grad_input.contiguous(static_cast<int64_t>(MemoryFormat::ChannelsLast3d));
+        }
+    }
     return std::make_tuple(grad_input, grad_weight, grad_bias);
 }
 
@@ -377,20 +391,40 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> layer_norm_forward(
     impl::ExcludeDispatchKeyGuard no_autograd(DispatchKeySet::autograd_keys());
 
     const Tensor x = contiguous_on_device(input);
-    const Tensor xf = contiguous_on_device(to_dtype(x, DType::Float32));
     int64_t inner = 1;
     for (int64_t s : normalized_shape) inner *= s;
-    const int64_t outer = xf.numel() / inner;
-    const RowStats moments = row_stats(xf.reshape({outer, inner}), index, eps, false);
+    const int64_t outer = x.numel() / inner;
     const auto shape = stats_shape(input, normalized_shape);
-    const Tensor mean = moments.mean.reshape(shape);
-    const Tensor rstd = moments.invstd.reshape(shape);
-    const Tensor centered = xf.sub(mean);
-    const Tensor xhat = centered.mul(rstd);
-    const Tensor w = affine_f32(weight, normalized_shape, index, 1.0);
-    const Tensor b = affine_f32(bias, normalized_shape, index, 0.0);
-    const Tensor out = contiguous_on_device(to_dtype(xhat.mul(w).add(b), input.dtype()));
-    return std::make_tuple(out, contiguous_on_device(mean), contiguous_on_device(rstd));
+
+    Tensor y = empty_on(x.sizes().vec(), x.dtype(), index);
+    Tensor mean = empty_on(shape, DType::Float32, index);
+    Tensor rstd = empty_on(shape, DType::Float32, index);
+
+    Tensor w_t, b_t;
+    DType param_dt = x.dtype();
+    const bool has_w = weight.has_value() && weight->defined();
+    const bool has_b = bias.has_value() && bias->defined();
+    if (has_w) {
+        w_t = contiguous_on_device(*weight);
+        param_dt = w_t.dtype();
+    }
+    if (has_b) {
+        b_t = contiguous_on_device(*bias);
+        if (!has_w) param_dt = b_t.dtype();
+        else if (b_t.dtype() != param_dt) b_t = contiguous_on_device(to_dtype(b_t, param_dt));
+    }
+
+    const auto xcode = dtype_code(x.dtype());
+    const auto pcode = dtype_code(param_dt);
+    if (!xcode || !pcode) return std::nullopt;
+    DeviceGuard guard(index);
+    check_launch(tp_musa_layer_norm_fwd(
+                     x.data_ptr(), has_w ? w_t.data_ptr() : nullptr,
+                     has_b ? b_t.data_ptr() : nullptr, y.data_ptr(), mean.data_ptr<float>(),
+                     rstd.data_ptr<float>(), *xcode, *pcode, outer, inner, static_cast<float>(eps),
+                     stream(index)),
+                 "layer_norm_fwd");
+    return std::make_tuple(y, mean, rstd);
 }
 
 std::optional<std::tuple<Tensor, Tensor, Tensor>> layer_norm_backward(
@@ -410,10 +444,14 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> layer_norm_backward(
         return std::nullopt;
     }
 
-    const int64_t axis = input.dim() - static_cast<int64_t>(normalized_shape.size());
     int64_t inner = 1;
     for (int64_t s : normalized_shape) inner *= s;
     const int64_t outer = inner == 0 ? 0 : input.numel() / inner;
+
+    impl::ExcludeDispatchKeyGuard no_autograd(DispatchKeySet::autograd_keys());
+    const Tensor x = contiguous_on_device(input);
+    const Tensor dy = contiguous_on_device(
+        grad_output.dtype() == x.dtype() ? grad_output : to_dtype(grad_output, x.dtype()));
 
     Tensor mean, rstd;
     if (have_saved) {
@@ -422,36 +460,18 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> layer_norm_backward(
             saved_rstd->numel() != outer) {
             return std::nullopt;
         }
-        const auto shape = stats_shape(input, normalized_shape);
-        mean = contiguous_on_device(to_dtype(contiguous_on_device(*saved_mean), DType::Float32))
-                   .reshape(shape);
-        rstd = contiguous_on_device(to_dtype(contiguous_on_device(*saved_rstd), DType::Float32))
-                   .reshape(shape);
-    }
-
-    impl::ExcludeDispatchKeyGuard no_autograd(DispatchKeySet::autograd_keys());
-    const Tensor x = contiguous_on_device(input);
-    const Tensor xf = contiguous_on_device(to_dtype(x, DType::Float32));
-    const Tensor dy =
-        contiguous_on_device(to_dtype(contiguous_on_device(grad_output), DType::Float32));
-    const auto axes = range(axis, input.dim());
-    if (!have_saved) {
+        mean = contiguous_on_device(saved_mean->dtype() == DType::Float32
+                                        ? *saved_mean
+                                        : to_dtype(*saved_mean, DType::Float32));
+        rstd = contiguous_on_device(saved_rstd->dtype() == DType::Float32
+                                        ? *saved_rstd
+                                        : to_dtype(*saved_rstd, DType::Float32));
+    } else {
+        const Tensor xf = contiguous_on_device(to_dtype(x, DType::Float32));
         const RowStats moments = row_stats(xf.reshape({outer, inner}), index, eps, false);
-        const auto shape = stats_shape(input, normalized_shape);
-        mean = moments.mean.reshape(shape);
-        rstd = moments.invstd.reshape(shape);
+        mean = moments.mean;
+        rstd = moments.invstd;
     }
-    const Tensor xhat = xf.sub(mean).mul(rstd);
-    const Tensor w = affine_f32(weight, normalized_shape, index, 1.0);
-    const Tensor dy_eff = dy.mul(w);
-    const Tensor s_dy = dy_eff.sum(axes, true);
-    const Tensor s_dy_xhat = dy_eff.mul(xhat).sum(axes, true);
-    const double count = static_cast<double>(inner);
-    const Tensor dxf = dy_eff.mul(Scalar(count))
-                           .sub(s_dy)
-                           .sub(xhat.mul(s_dy_xhat))
-                           .mul(rstd)
-                           .mul(Scalar(1.0 / count));
 
     const bool has_weight = weight.has_value() && weight->defined();
     const bool has_bias = bias.has_value() && bias->defined();
@@ -462,19 +482,52 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> layer_norm_backward(
         want_bias = mask->size() > 2 && (*mask)[2];
     }
 
-    Tensor grad_input, grad_weight, grad_bias;
-    if (want_input) grad_input = contiguous_on_device(to_dtype(dxf, grad_output.dtype()));
-    if (want_weight) {
-        const auto leading = range(0, axis);
-        const Tensor prod = dy.mul(xhat);
-        Tensor gw = leading.empty() ? prod : prod.sum(leading, false);
-        grad_weight = contiguous_on_device(to_dtype(gw.reshape(normalized_shape), weight->dtype()));
+    Tensor w_t;
+    DType param_dt = x.dtype();
+    if (has_weight) {
+        w_t = contiguous_on_device(*weight);
+        param_dt = w_t.dtype();
     }
+
+    Tensor dx = want_input ? empty_on(x.sizes().vec(), x.dtype(), index) : Tensor();
+    Tensor dw_f32 = want_weight ? empty_on(normalized_shape, DType::Float32, index) : Tensor();
+    Tensor db_f32 = want_bias ? empty_on(normalized_shape, DType::Float32, index) : Tensor();
+    if (want_weight) dw_f32.zero_();
+    if (want_bias) db_f32.zero_();
+
+    const auto xcode = dtype_code(x.dtype());
+    const auto pcode = dtype_code(param_dt);
+    if (!xcode || !pcode) return std::nullopt;
+    if (want_input || want_weight || want_bias) {
+        DeviceGuard guard(index);
+        check_launch(tp_musa_layer_norm_bwd(
+                         dy.data_ptr(), x.data_ptr(), mean.data_ptr<float>(),
+                         rstd.data_ptr<float>(), has_weight ? w_t.data_ptr() : nullptr,
+                         want_input ? dx.data_ptr() : nullptr,
+                         want_weight ? dw_f32.data_ptr<float>() : nullptr,
+                         want_bias ? db_f32.data_ptr<float>() : nullptr, *xcode, *pcode, outer,
+                         inner, want_input ? 1 : 0, want_weight ? 1 : 0, want_bias ? 1 : 0,
+                         stream(index)),
+                     "layer_norm_bwd");
+    }
+
+    Tensor grad_input =
+        want_input ? (dx.dtype() == grad_output.dtype() ? dx : to_dtype(dx, grad_output.dtype()))
+                   : Tensor();
+    Tensor grad_weight =
+        want_weight ? (weight->dtype() == DType::Float32 ? dw_f32 : to_dtype(dw_f32, weight->dtype()))
+                    : Tensor();
+    Tensor grad_bias;
     if (want_bias) {
-        const auto leading = range(0, axis);
-        Tensor gb = leading.empty() ? dy : dy.sum(leading, false);
         const DType dt = has_bias ? bias->dtype() : input.dtype();
-        grad_bias = contiguous_on_device(to_dtype(gb.reshape(normalized_shape), dt));
+        grad_bias = (dt == DType::Float32) ? db_f32 : to_dtype(db_f32, dt);
+    }
+    if (grad_input.defined()) {
+        if (is_channels_last_2d(input)) {
+            grad_input = grad_input.contiguous(static_cast<int64_t>(MemoryFormat::ChannelsLast));
+        } else if (is_channels_last_3d(input)) {
+            grad_input = grad_input.contiguous(static_cast<int64_t>(MemoryFormat::ChannelsLast3d));
+        }
     }
     return std::make_tuple(grad_input, grad_weight, grad_bias);
 }
@@ -668,6 +721,13 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> group_norm_backward(
     if (want_bias) {
         const DType dt = has_bias ? bias->dtype() : input.dtype();
         grad_bias = contiguous_on_device(to_dtype(db, dt));
+    }
+    if (grad_input.defined()) {
+        if (is_channels_last_2d(input)) {
+            grad_input = grad_input.contiguous(static_cast<int64_t>(MemoryFormat::ChannelsLast));
+        } else if (is_channels_last_3d(input)) {
+            grad_input = grad_input.contiguous(static_cast<int64_t>(MemoryFormat::ChannelsLast3d));
+        }
     }
     return std::make_tuple(grad_input, grad_weight, grad_bias);
 }

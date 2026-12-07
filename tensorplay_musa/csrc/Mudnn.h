@@ -46,9 +46,18 @@ private:
     size_t size_;
 };
 
+// Channels-last layout helpers (NHWC for 4-D, NDHWC for 5-D).
+bool is_channels_last_2d(const Tensor& t);
+bool is_channels_last_3d(const Tensor& t);
+inline bool is_channels_last(const Tensor& t) {
+    return is_channels_last_2d(t) || is_channels_last_3d(t);
+}
+Tensor empty_channels_last_on(const std::vector<int64_t>& sizes, DType dtype, int index);
+Tensor to_channels_last_on_device(const Tensor& t);
+
 // A tensor descriptor.  Sizes and strides come from the tensor (a 0-d tensor
-// is described as one element).  ``valid`` is false when the shape does not
-// fit muDNN's int-sized dimensions or the type has no muDNN equivalent.
+// is described as one element).  Channels-last 4-D/5-D tensors use the explicit
+// MUDNN_TENSOR_NHWC / MUDNN_TENSOR_NDHWC format so muDNN selects NHWC kernels.
 class TensorDesc {
 public:
     explicit TensorDesc(const Tensor& t);
@@ -65,14 +74,14 @@ public:
 
 private:
     void set(const std::vector<int64_t>& sizes, const std::vector<int64_t>& strides,
-             DType dtype);
+             DType dtype, bool nhwc = false);
     mudnnTensorDescriptor_t desc_ = nullptr;
 };
 
-// A filter descriptor in channel-first order: the weight tensor itself.
+// A filter descriptor in either NCHW (channel-first) or NHWC/NDHWC (channels-last) order.
 class FilterDesc {
 public:
-    explicit FilterDesc(const Tensor& w);
+    explicit FilterDesc(const Tensor& w, bool channels_last = false);
     ~FilterDesc();
     FilterDesc(FilterDesc&& other) noexcept : desc_(other.desc_) { other.desc_ = nullptr; }
     FilterDesc& operator=(FilterDesc&& other) noexcept;
@@ -114,6 +123,9 @@ public:
 private:
     bool active_;
 };
+
+// Rebind cached muDNN handle away from ``s`` before ``s`` is destroyed.
+void mudnn_unbind_stream(int index, musaStream_t s);
 
 } // namespace musa
 } // namespace tensorplay
