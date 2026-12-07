@@ -1,24 +1,30 @@
-// Collective communication for the MUSA device backend, on top of the MCCL
-// library.
+// Production collective communication for the MUSA device backend via MCCL.
 //
-// Everything here is exported through a flat C ABI: the Python process-group
-// object marshals tensors as device pointers, so a generated binding layer
-// would only add a second place to describe the same arguments.  Each entry
-// point returns 0 on success and a negative code on failure, with the message
-// readable from ``tp_musa_mccl_last_error``; no exception is allowed to cross
-// the ``ctypes`` boundary.
+// Features:
+//   - Dedicated per-device high-priority communication stream for compute/comm
+//     overlap (ordered with the caller's active stream via MUSA events).
+//   - Automatic CachingAllocator ``record_stream`` lifetime tracking for all
+//     send/recv device buffers used on the communication stream.
+//   - Full dtype support including BF16 (``mcclBfloat16``), FP16/FP32/FP64,
+//     and signed/unsigned integers (Int8/UInt8/Int32/UInt32/Int64/UInt64).
+//   - Watchdog async error inspection (``mcclCommGetAsyncError``).
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 #include <mccl.h>
 
+#include "MusaAllocator.h"
 #include "MusaRuntime.h"
 
 namespace tensorplay {
 namespace musa {
 namespace {
+
+constexpr int kMaxDevices = 64;
 
 thread_local std::string g_last_error;
 
@@ -26,9 +32,48 @@ void set_last_error(const char* message) {
     g_last_error = message == nullptr ? std::string() : std::string(message);
 }
 
-// Reduction codes and element-type codes are a private convention shared with
-// ``tensorplay_musa.distributed``; the values are chosen so the Python side
-// never has to mirror the MCCL enumerations.
+// Per-device dedicated communication stream (high priority, non-blocking).
+musaStream_t comm_stream(int device) {
+    static std::mutex mu;
+    static std::array<musaStream_t, kMaxDevices> streams{};
+    if (device < 0 || device >= kMaxDevices) return stream(device);
+    std::lock_guard<std::mutex> lock(mu);
+    if (streams[device] == nullptr) {
+        DeviceGuard guard(device);
+        int least_prio = 0, greatest_prio = 0;
+        if (musaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == musaSuccess) {
+            if (musaStreamCreateWithPriority(&streams[device], musaStreamNonBlocking,
+                                             greatest_prio) != musaSuccess) {
+                TP_MUSA_CHECK(
+                    musaStreamCreateWithFlags(&streams[device], musaStreamNonBlocking));
+            }
+        } else {
+            TP_MUSA_CHECK(musaStreamCreateWithFlags(&streams[device], musaStreamNonBlocking));
+        }
+    }
+    return streams[device];
+}
+
+// Ensure ``comm_stream(device)`` waits for all prior compute queued on the
+// caller's active stream for ``device`` without stalling the host.
+void sync_compute_to_comm(int device) {
+    musaStream_t compute = stream(device);
+    musaStream_t comm = comm_stream(device);
+    if (compute == comm) return;
+    DeviceGuard guard(device);
+    musaEvent_t ev = nullptr;
+    TP_MUSA_CHECK(musaEventCreateWithFlags(&ev, musaEventDisableTiming));
+    TP_MUSA_CHECK(musaEventRecord(ev, compute));
+    TP_MUSA_CHECK(musaStreamWaitEvent(comm, ev, 0));
+    musaEventDestroy(ev);
+}
+
+void track_comm_buffer(const void* ptr, int device) {
+    if (ptr != nullptr) {
+        record_stream(ptr, comm_stream(device));
+    }
+}
+
 bool mccl_data_type(int code, mcclDataType_t* out) {
     switch (code) {
         case 0: *out = mcclUint8; return true;
@@ -40,6 +85,9 @@ bool mccl_data_type(int code, mcclDataType_t* out) {
 #if defined(MARCH_TYPE) && (MARCH_TYPE >= 220)
         case 6: *out = mcclBfloat16; return true;
 #endif
+        case 7: *out = mcclInt8; return true;
+        case 8: *out = mcclUint32; return true;
+        case 9: *out = mcclUint64; return true;
         default: return false;
     }
 }
@@ -67,16 +115,10 @@ mcclComm_t as_comm(void* handle) {
 
 extern "C" {
 
-// Human-readable message for the most recent failure on this thread.
 const char* tp_musa_mccl_last_error() { return g_last_error.c_str(); }
 
-// Bytes of an opaque unique identifier; the caller shares that many bytes
-// verbatim to let every rank join the same communicator.
 int tp_musa_mccl_unique_id_bytes() { return static_cast<int>(sizeof(mcclUniqueId)); }
 
-// Prepare ``out`` (``tp_musa_mccl_unique_id_bytes()`` bytes) as a unique
-// communicator identifier.  Only the rank that hosts the rendezvous needs to
-// call it.
 int tp_musa_mccl_get_unique_id(void* out) {
     try {
         TP_CHECK(out != nullptr, "MCCL: null unique identifier buffer");
@@ -92,9 +134,6 @@ int tp_musa_mccl_get_unique_id(void* out) {
     }
 }
 
-// Create the communicator of ``rank`` (of ``nranks``) joining the unique
-// identifier ``id``.  ``*comm_out`` receives an opaque handle.  This call is
-// collective and must be issued by every rank.
 int tp_musa_mccl_comm_init(int rank, int nranks, const void* id, void** comm_out) {
     try {
         TP_CHECK(comm_out != nullptr, "MCCL: null output communicator");
@@ -117,11 +156,9 @@ int tp_musa_mccl_comm_init(int rank, int nranks, const void* id, void** comm_out
     }
 }
 
-// Tear down a communicator once all of its work has completed.
 int tp_musa_mccl_comm_destroy(void* handle) {
     try {
-        mcclComm_t comm = as_comm(handle);
-        check(mcclCommDestroy(comm), "commDestroy");
+        check(mcclCommDestroy(as_comm(handle)), "commDestroy");
         return 0;
     } catch (const std::exception& error) {
         set_last_error(error.what());
@@ -132,7 +169,6 @@ int tp_musa_mccl_comm_destroy(void* handle) {
     }
 }
 
-// Abort a communicator; in-flight work is not waited on.
 int tp_musa_mccl_comm_abort(void* handle) {
     try {
         check(mcclCommAbort(as_comm(handle)), "commAbort");
@@ -146,7 +182,24 @@ int tp_musa_mccl_comm_abort(void* handle) {
     }
 }
 
-// Accessors used when a caller has to decide what to exchange.
+int tp_musa_mccl_comm_get_async_error(void* handle) {
+    try {
+        mcclResult_t async_err = mcclSuccess;
+        check(mcclCommGetAsyncError(as_comm(handle), &async_err), "commGetAsyncError");
+        if (async_err != mcclSuccess) {
+            set_last_error("MCCL asynchronous communicator error");
+            return -static_cast<int>(async_err);
+        }
+        return 0;
+    } catch (const std::exception& error) {
+        set_last_error(error.what());
+        return -1;
+    } catch (...) {
+        set_last_error("unknown MCCL failure");
+        return -1;
+    }
+}
+
 int tp_musa_mccl_comm_rank(void* handle, int* rank_out) {
     try {
         check(mcclCommUserRank(as_comm(handle), rank_out), "commUserRank");
@@ -173,8 +226,88 @@ int tp_musa_mccl_comm_count(void* handle, int* count_out) {
     }
 }
 
-// Queue the collectives on ``device``.  ``send``/``recv`` are device
-// pointers; ``count`` is an element count in ``dtype``.
+void* tp_musa_mccl_comm_stream(int device) {
+    try {
+        return comm_stream(device);
+    } catch (const std::exception& error) {
+        set_last_error(error.what());
+        return nullptr;
+    } catch (...) {
+        set_last_error("unknown MCCL failure");
+        return nullptr;
+    }
+}
+
+// Record a completion event on ``comm_stream(device)`` for async overlap.
+void* tp_musa_mccl_record_done(int device) {
+    try {
+        DeviceGuard guard(device);
+        musaEvent_t ev = nullptr;
+        TP_MUSA_CHECK(musaEventCreateWithFlags(&ev, musaEventDisableTiming));
+        TP_MUSA_CHECK(musaEventRecord(ev, comm_stream(device)));
+        return ev;
+    } catch (const std::exception& error) {
+        set_last_error(error.what());
+        return nullptr;
+    } catch (...) {
+        set_last_error("unknown MCCL failure");
+        return nullptr;
+    }
+}
+
+// Make the caller's active compute stream wait on a comm completion event (GPU-side).
+int tp_musa_mccl_wait_on_compute_stream(int device, void* event_handle) {
+    try {
+        if (event_handle == nullptr) return 0;
+        DeviceGuard guard(device);
+        TP_MUSA_CHECK(musaStreamWaitEvent(stream(device), static_cast<musaEvent_t>(event_handle), 0));
+        return 0;
+    } catch (const std::exception& error) {
+        set_last_error(error.what());
+        return -1;
+    } catch (...) {
+        set_last_error("unknown MCCL failure");
+        return -1;
+    }
+}
+
+int tp_musa_mccl_event_query(void* event_handle) {
+    try {
+        if (event_handle == nullptr) return 1;
+        const musaError_t st = musaEventQuery(static_cast<musaEvent_t>(event_handle));
+        if (st == musaSuccess) return 1;
+        if (st == musaErrorNotReady) return 0;
+        TP_MUSA_CHECK(st);
+        return -1;
+    } catch (const std::exception& error) {
+        set_last_error(error.what());
+        return -1;
+    } catch (...) {
+        set_last_error("unknown MCCL failure");
+        return -1;
+    }
+}
+
+int tp_musa_mccl_event_sync(void* event_handle) {
+    try {
+        if (event_handle == nullptr) return 0;
+        TP_MUSA_CHECK(musaEventSynchronize(static_cast<musaEvent_t>(event_handle)));
+        return 0;
+    } catch (const std::exception& error) {
+        set_last_error(error.what());
+        return -1;
+    } catch (...) {
+        set_last_error("unknown MCCL failure");
+        return -1;
+    }
+}
+
+void tp_musa_mccl_event_destroy(void* event_handle) {
+    if (event_handle != nullptr) {
+        musaEventDestroy(static_cast<musaEvent_t>(event_handle));
+    }
+}
+
 int tp_musa_mccl_all_reduce(const void* send, void* recv, size_t count, int dtype, int op,
                             int device, void* handle) {
     try {
@@ -183,7 +316,10 @@ int tp_musa_mccl_all_reduce(const void* send, void* recv, size_t count, int dtyp
         TP_CHECK(mccl_data_type(dtype, &type), "MCCL: unsupported data type code ", dtype);
         TP_CHECK(mccl_reduce_op(op, &reduce), "MCCL: unsupported reduction code ", op);
         DeviceGuard guard(device);
-        check(mcclAllReduce(send, recv, count, type, reduce, as_comm(handle), stream(device)),
+        sync_compute_to_comm(device);
+        track_comm_buffer(send, device);
+        track_comm_buffer(recv, device);
+        check(mcclAllReduce(send, recv, count, type, reduce, as_comm(handle), comm_stream(device)),
               "allReduce");
         return 0;
     } catch (const std::exception& error) {
@@ -201,7 +337,10 @@ int tp_musa_mccl_broadcast(const void* send, void* recv, size_t count, int dtype
         mcclDataType_t type;
         TP_CHECK(mccl_data_type(dtype, &type), "MCCL: unsupported data type code ", dtype);
         DeviceGuard guard(device);
-        check(mcclBroadcast(send, recv, count, type, root, as_comm(handle), stream(device)),
+        sync_compute_to_comm(device);
+        track_comm_buffer(send, device);
+        track_comm_buffer(recv, device);
+        check(mcclBroadcast(send, recv, count, type, root, as_comm(handle), comm_stream(device)),
               "broadcast");
         return 0;
     } catch (const std::exception& error) {
@@ -221,7 +360,11 @@ int tp_musa_mccl_reduce(const void* send, void* recv, size_t count, int dtype, i
         TP_CHECK(mccl_data_type(dtype, &type), "MCCL: unsupported data type code ", dtype);
         TP_CHECK(mccl_reduce_op(op, &reduce), "MCCL: unsupported reduction code ", op);
         DeviceGuard guard(device);
-        check(mcclReduce(send, recv, count, type, reduce, root, as_comm(handle), stream(device)),
+        sync_compute_to_comm(device);
+        track_comm_buffer(send, device);
+        track_comm_buffer(recv, device);
+        check(mcclReduce(send, recv, count, type, reduce, root, as_comm(handle),
+                         comm_stream(device)),
               "reduce");
         return 0;
     } catch (const std::exception& error) {
@@ -239,7 +382,10 @@ int tp_musa_mccl_all_gather(const void* send, void* recv, size_t count, int dtyp
         mcclDataType_t type;
         TP_CHECK(mccl_data_type(dtype, &type), "MCCL: unsupported data type code ", dtype);
         DeviceGuard guard(device);
-        check(mcclAllGather(send, recv, count, type, as_comm(handle), stream(device)),
+        sync_compute_to_comm(device);
+        track_comm_buffer(send, device);
+        track_comm_buffer(recv, device);
+        check(mcclAllGather(send, recv, count, type, as_comm(handle), comm_stream(device)),
               "allGather");
         return 0;
     } catch (const std::exception& error) {
@@ -259,7 +405,11 @@ int tp_musa_mccl_reduce_scatter(const void* send, void* recv, size_t count, int 
         TP_CHECK(mccl_data_type(dtype, &type), "MCCL: unsupported data type code ", dtype);
         TP_CHECK(mccl_reduce_op(op, &reduce), "MCCL: unsupported reduction code ", op);
         DeviceGuard guard(device);
-        check(mcclReduceScatter(send, recv, count, type, reduce, as_comm(handle), stream(device)),
+        sync_compute_to_comm(device);
+        track_comm_buffer(send, device);
+        track_comm_buffer(recv, device);
+        check(mcclReduceScatter(send, recv, count, type, reduce, as_comm(handle),
+                                comm_stream(device)),
               "reduceScatter");
         return 0;
     } catch (const std::exception& error) {
@@ -271,15 +421,15 @@ int tp_musa_mccl_reduce_scatter(const void* send, void* recv, size_t count, int 
     }
 }
 
-// Point-to-point primitives.  A matched send/recv pair must be issued inside
-// one group so the library can order them without deadlocking.
 int tp_musa_mccl_send(const void* buffer, size_t count, int dtype, int peer, int device,
                       void* handle) {
     try {
         mcclDataType_t type;
         TP_CHECK(mccl_data_type(dtype, &type), "MCCL: unsupported data type code ", dtype);
         DeviceGuard guard(device);
-        check(mcclSend(buffer, count, type, peer, as_comm(handle), stream(device)), "send");
+        sync_compute_to_comm(device);
+        track_comm_buffer(buffer, device);
+        check(mcclSend(buffer, count, type, peer, as_comm(handle), comm_stream(device)), "send");
         return 0;
     } catch (const std::exception& error) {
         set_last_error(error.what());
@@ -295,7 +445,9 @@ int tp_musa_mccl_recv(void* buffer, size_t count, int dtype, int peer, int devic
         mcclDataType_t type;
         TP_CHECK(mccl_data_type(dtype, &type), "MCCL: unsupported data type code ", dtype);
         DeviceGuard guard(device);
-        check(mcclRecv(buffer, count, type, peer, as_comm(handle), stream(device)), "recv");
+        sync_compute_to_comm(device);
+        track_comm_buffer(buffer, device);
+        check(mcclRecv(buffer, count, type, peer, as_comm(handle), comm_stream(device)), "recv");
         return 0;
     } catch (const std::exception& error) {
         set_last_error(error.what());
@@ -306,8 +458,6 @@ int tp_musa_mccl_recv(void* buffer, size_t count, int dtype, int peer, int devic
     }
 }
 
-// Group delimiters, so a set of point-to-point primitives is submitted as one
-// batch.
 int tp_musa_mccl_group_start() {
     try {
         check(mcclGroupStart(), "groupStart");
@@ -334,10 +484,11 @@ int tp_musa_mccl_group_end() {
     }
 }
 
-// Block until every collective queued on ``device`` has finished.
 int tp_musa_mccl_synchronize(int device) {
     try {
-        synchronize(device);
+        DeviceGuard guard(device);
+        TP_MUSA_CHECK(musaStreamSynchronize(comm_stream(device)));
+        synchronize_current_stream(device);
         return 0;
     } catch (const std::exception& error) {
         set_last_error(error.what());
@@ -348,16 +499,56 @@ int tp_musa_mccl_synchronize(int device) {
     }
 }
 
-// 1 when the device stream is idle, 0 while work is outstanding, negative on
-// failure.  Lets a work handle answer ``is_completed`` without blocking.
 int tp_musa_mccl_stream_idle(int device) {
     try {
         DeviceGuard guard(device);
-        const musaError_t status = musaStreamQuery(stream(device));
+        const musaError_t status = musaStreamQuery(comm_stream(device));
         if (status == musaSuccess) return 1;
         if (status == musaErrorNotReady) return 0;
         TP_MUSA_CHECK(status);
         return -1;
+    } catch (const std::exception& error) {
+        set_last_error(error.what());
+        return -1;
+    } catch (...) {
+        set_last_error("unknown MCCL failure");
+        return -1;
+    }
+}
+
+int tp_musa_mccl_all_reduce_premul_sum(const void* sendbuf, void* recvbuf, size_t count,
+                                       int dtype_code, double factor, int device, void* comm_handle) {
+    try {
+        mcclDataType_t dtype{};
+        TP_CHECK(mccl_data_type(dtype_code, &dtype), "MCCL: unsupported dtype code ", dtype_code);
+        mcclComm_t comm = as_comm(comm_handle);
+        DeviceGuard guard(device);
+        sync_compute_to_comm(device);
+        track_comm_buffer(sendbuf, device);
+        track_comm_buffer(recvbuf, device);
+        mcclRedOp_t op{};
+        float f32 = static_cast<float>(factor);
+        double f64 = factor;
+        const void* scalar_ptr = (dtype == mcclFloat64) ? static_cast<const void*>(&f64)
+                                                        : static_cast<const void*>(&f32);
+        if (dtype == mcclFloat16 || dtype == mcclBfloat16) {
+            // Host scalar in FP32 for non-FP64 types or fallback if unsupported.
+            mcclResult_t st = mcclRedOpCreatePreMulSum(&op, const_cast<void*>(scalar_ptr), dtype,
+                                                       mcclScalarHostImmediate, comm);
+            if (st != mcclSuccess) {
+                set_last_error("mcclRedOpCreatePreMulSum unsupported for dtype");
+                return -2;
+            }
+        } else {
+            check(mcclRedOpCreatePreMulSum(&op, const_cast<void*>(scalar_ptr), dtype,
+                                           mcclScalarHostImmediate, comm),
+                  "mcclRedOpCreatePreMulSum");
+        }
+        mcclResult_t ar_st =
+            mcclAllReduce(sendbuf, recvbuf, count, dtype, op, comm, comm_stream(device));
+        (void)mcclRedOpDestroy(op, comm);
+        check(ar_st, "mcclAllReduce(PreMulSum)");
+        return 0;
     } catch (const std::exception& error) {
         set_last_error(error.what());
         return -1;

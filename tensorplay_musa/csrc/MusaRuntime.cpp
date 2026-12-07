@@ -1,8 +1,15 @@
 #include "MusaRuntime.h"
+#include "MusaAllocator.h"
+#include "MusaBlas.h"
+#include "Mudnn.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <memory>
 #include <mutex>
+
+#include "MusaAllocator.h"
 
 namespace tensorplay {
 namespace musa {
@@ -11,8 +18,23 @@ namespace {
 
 constexpr int kMaxDevices = 64;
 
-std::array<std::atomic<musaStream_t>, kMaxDevices> g_streams{};
+std::array<std::atomic<musaStream_t>, kMaxDevices> g_default_streams{};
 std::mutex g_stream_lock;
+
+std::array<std::unique_ptr<DeviceProperties>, kMaxDevices> g_props{};
+std::array<std::once_flag, kMaxDevices> g_props_once{};
+
+std::atomic<bool> g_allow_tf32_blas{true};
+std::atomic<bool> g_allow_tf32_dnn{true};
+
+struct ThreadStreams {
+    std::array<musaStream_t, kMaxDevices> current{};
+};
+
+ThreadStreams& thread_streams() {
+    thread_local ThreadStreams ts;
+    return ts;
+}
 
 void check_index(int index) {
     const int count = device_count();
@@ -42,25 +64,69 @@ void set_device(int index) {
     TP_MUSA_CHECK(musaSetDevice(index));
 }
 
-std::pair<int, int> capability(int index) {
-    static std::array<std::atomic<int>, kMaxDevices> cached{};
+const DeviceProperties& device_properties(int index) {
     check_index(index);
-    int packed = cached[index].load(std::memory_order_acquire);
-    if (packed == 0) {
-        int major = 0, minor = 0;
+    std::call_once(g_props_once[index], [index] {
+        musaDeviceProp raw{};
         DeviceGuard guard(index);
-        TP_MUSA_CHECK(
-            musaDeviceGetAttribute(&major, musaDevAttrComputeCapabilityMajor, index));
-        TP_MUSA_CHECK(
-            musaDeviceGetAttribute(&minor, musaDevAttrComputeCapabilityMinor, index));
-        packed = (major << 16) | (minor & 0xffff);
-        cached[index].store(packed, std::memory_order_release);
-    }
-    return {packed >> 16, packed & 0xffff};
+        TP_MUSA_CHECK(musaGetDeviceProperties(&raw, index));
+        auto props = std::make_unique<DeviceProperties>();
+        props->name = raw.name;
+        props->major = raw.major;
+        props->minor = raw.minor;
+        props->total_memory = static_cast<int64_t>(raw.totalGlobalMem);
+        props->multi_processor_count = raw.multiProcessorCount;
+        props->warp_size = raw.warpSize;
+        props->max_threads_per_multi_processor = raw.maxThreadsPerMultiProcessor;
+        props->max_threads_per_block = raw.maxThreadsPerBlock;
+        props->shared_mem_per_block = static_cast<int64_t>(raw.sharedMemPerBlock);
+        props->l2_cache_size = raw.l2CacheSize;
+        props->clock_rate = raw.clockRate;
+        props->memory_clock_rate = raw.memoryClockRate;
+        props->memory_bus_width = raw.memoryBusWidth;
+        g_props[index] = std::move(props);
+    });
+    return *g_props[index];
+}
+
+std::pair<int, int> capability(int index) {
+    const auto& p = device_properties(index);
+    return {p.major, p.minor};
 }
 
 int index_of(const Device& device) {
     return device.index() < 0 ? current_device() : static_cast<int>(device.index());
+}
+
+bool can_device_access_peer(int device, int peer) {
+    check_index(device);
+    check_index(peer);
+    if (device == peer) return true;
+    int can = 0;
+    if (musaDeviceCanAccessPeer(&can, device, peer) != musaSuccess) return false;
+    return can != 0;
+}
+
+void enable_peer_access(int device, int peer) {
+    check_index(device);
+    check_index(peer);
+    if (device == peer) return;
+    DeviceGuard guard(device);
+    musaError_t st = musaDeviceEnablePeerAccess(peer, 0);
+    if (st == musaErrorPeerAccessAlreadyEnabled) {
+        (void)musaGetLastError();
+        return;
+    }
+    TP_MUSA_CHECK(st);
+}
+
+bool allow_tf32_blas() noexcept { return g_allow_tf32_blas.load(std::memory_order_relaxed); }
+void set_allow_tf32_blas(bool enabled) noexcept {
+    g_allow_tf32_blas.store(enabled, std::memory_order_relaxed);
+}
+bool allow_tf32_dnn() noexcept { return g_allow_tf32_dnn.load(std::memory_order_relaxed); }
+void set_allow_tf32_dnn(bool enabled) noexcept {
+    g_allow_tf32_dnn.store(enabled, std::memory_order_relaxed);
 }
 
 DeviceGuard::DeviceGuard(int index) : previous_(current_device()), current_(index) {
@@ -71,48 +137,190 @@ DeviceGuard::~DeviceGuard() {
     if (current_ != previous_) musaSetDevice(previous_);
 }
 
-musaStream_t stream(int index) {
+musaStream_t default_stream(int index) {
     check_index(index);
-    musaStream_t s = g_streams[index].load(std::memory_order_acquire);
+    musaStream_t s = g_default_streams[index].load(std::memory_order_acquire);
     if (s != nullptr) return s;
     std::lock_guard<std::mutex> lock(g_stream_lock);
-    s = g_streams[index].load(std::memory_order_relaxed);
+    s = g_default_streams[index].load(std::memory_order_relaxed);
     if (s == nullptr) {
         DeviceGuard guard(index);
         TP_MUSA_CHECK(musaStreamCreateWithFlags(&s, musaStreamNonBlocking));
-        g_streams[index].store(s, std::memory_order_release);
+        g_default_streams[index].store(s, std::memory_order_release);
     }
     return s;
 }
 
+musaStream_t stream(int index) {
+    check_index(index);
+    musaStream_t cur = thread_streams().current[index];
+    if (cur != nullptr) return cur;
+    return default_stream(index);
+}
+
+musaStream_t set_current_stream(int index, musaStream_t s) {
+    check_index(index);
+    auto& slot = thread_streams().current[index];
+    musaStream_t prev = slot != nullptr ? slot : default_stream(index);
+    slot = (s == default_stream(index)) ? nullptr : s;
+    return prev;
+}
+
+StreamGuard::StreamGuard(int index, musaStream_t s)
+    : index_(index), previous_(set_current_stream(index, s)), current_(stream(index)) {}
+
+StreamGuard::~StreamGuard() { set_current_stream(index_, previous_); }
+
+musaStream_t create_stream(int index, int priority) {
+    check_index(index);
+    DeviceGuard guard(index);
+    musaStream_t s = nullptr;
+    if (priority != 0) {
+        int least = 0, greatest = 0;
+        if (musaDeviceGetStreamPriorityRange(&least, &greatest) == musaSuccess) {
+            int clamped = std::max(greatest, std::min(least, priority));
+            TP_MUSA_CHECK(
+                musaStreamCreateWithPriority(&s, musaStreamNonBlocking, clamped));
+            return s;
+        }
+    }
+    TP_MUSA_CHECK(musaStreamCreateWithFlags(&s, musaStreamNonBlocking));
+    return s;
+}
+
+void destroy_stream(musaStream_t s, int index) {
+    if (s == nullptr) return;
+    check_index(index);
+    if (s == g_default_streams[index].load(std::memory_order_acquire)) return;
+    auto& slot = thread_streams().current[index];
+    if (slot == s) slot = nullptr;
+    release_stream(index, s);
+    blas_unbind_stream(index, s);
+    mudnn_unbind_stream(index, s);
+    DeviceGuard guard(index);
+    musaStreamDestroy(s);
+}
+
+bool stream_query(musaStream_t s) {
+    musaError_t st = musaStreamQuery(s);
+    if (st == musaSuccess) return true;
+    if (st == musaErrorNotReady) {
+        (void)musaGetLastError();
+        return false;
+    }
+    TP_MUSA_CHECK(st);
+    return false;
+}
+
+void stream_synchronize(musaStream_t s, int index) {
+    DeviceGuard guard(index);
+    TP_MUSA_CHECK(musaStreamSynchronize(s));
+}
+
+void stream_wait_event(musaStream_t s, musaEvent_t e, int index) {
+    DeviceGuard guard(index);
+    TP_MUSA_CHECK(musaStreamWaitEvent(s, e, 0));
+}
+
+musaEvent_t create_event(int index, bool enable_timing, bool blocking, bool interprocess) {
+    check_index(index);
+    DeviceGuard guard(index);
+    unsigned int flags = 0;
+    if (!enable_timing) flags |= musaEventDisableTiming;
+    if (blocking) flags |= musaEventBlockingSync;
+    if (interprocess) flags |= musaEventInterprocess;
+    musaEvent_t e = nullptr;
+    TP_MUSA_CHECK(musaEventCreateWithFlags(&e, flags));
+    return e;
+}
+
+void destroy_event(musaEvent_t e) {
+    if (e != nullptr) musaEventDestroy(e);
+}
+
+void event_record(musaEvent_t e, musaStream_t s, int index) {
+    DeviceGuard guard(index);
+    TP_MUSA_CHECK(musaEventRecord(e, s != nullptr ? s : stream(index)));
+}
+
+void event_synchronize(musaEvent_t e) { TP_MUSA_CHECK(musaEventSynchronize(e)); }
+
+bool event_query(musaEvent_t e) {
+    musaError_t st = musaEventQuery(e);
+    if (st == musaSuccess) return true;
+    if (st == musaErrorNotReady) {
+        (void)musaGetLastError();
+        return false;
+    }
+    TP_MUSA_CHECK(st);
+    return false;
+}
+
+float event_elapsed_time(musaEvent_t start, musaEvent_t end) {
+    float ms = 0.0f;
+    TP_MUSA_CHECK(musaEventElapsedTime(&ms, start, end));
+    return ms;
+}
+
 void synchronize(int index) {
+    check_index(index);
+    DeviceGuard guard(index);
+    TP_MUSA_CHECK(musaDeviceSynchronize());
+}
+
+void synchronize_current_stream(int index) {
+    check_index(index);
     DeviceGuard guard(index);
     TP_MUSA_CHECK(musaStreamSynchronize(stream(index)));
 }
 
-void copy_to_device(void* device_dst, const void* host_src, size_t nbytes, int index) {
+void copy_to_device(void* device_dst, const void* host_src, size_t nbytes, int index,
+                    bool non_blocking) {
     if (nbytes == 0) return;
     DeviceGuard guard(index);
     musaStream_t s = stream(index);
-    TP_MUSA_CHECK(
-        musaMemcpyAsync(device_dst, host_src, nbytes, musaMemcpyHostToDevice, s));
-    // The source is pageable host memory the caller may free on return.
-    TP_MUSA_CHECK(musaStreamSynchronize(s));
+    TP_MUSA_CHECK(musaMemcpyAsync(device_dst, host_src, nbytes, musaMemcpyHostToDevice, s));
+    if (!(non_blocking && is_pinned_host_ptr(host_src))) {
+        TP_MUSA_CHECK(musaStreamSynchronize(s));
+    }
 }
 
-void copy_to_host(void* host_dst, const void* device_src, size_t nbytes, int index) {
+void copy_to_host(void* host_dst, const void* device_src, size_t nbytes, int index,
+                  bool non_blocking) {
     if (nbytes == 0) return;
     DeviceGuard guard(index);
     musaStream_t s = stream(index);
-    TP_MUSA_CHECK(
-        musaMemcpyAsync(host_dst, device_src, nbytes, musaMemcpyDeviceToHost, s));
-    TP_MUSA_CHECK(musaStreamSynchronize(s));
+    TP_MUSA_CHECK(musaMemcpyAsync(host_dst, device_src, nbytes, musaMemcpyDeviceToHost, s));
+    if (!(non_blocking && is_pinned_host_ptr(host_dst))) {
+        TP_MUSA_CHECK(musaStreamSynchronize(s));
+    }
 }
 
 void copy_on_device(void* dst, const void* src, size_t nbytes, int index) {
     if (nbytes == 0) return;
     DeviceGuard guard(index);
-    TP_MUSA_CHECK(musaMemcpyAsync(dst, src, nbytes, musaMemcpyDeviceToDevice, stream(index)));
+    TP_MUSA_CHECK(
+        musaMemcpyAsync(dst, src, nbytes, musaMemcpyDeviceToDevice, stream(index)));
+}
+
+void copy_peer_to_peer(void* dst, int dst_index, const void* src, int src_index,
+                       size_t nbytes) {
+    if (nbytes == 0) return;
+    if (dst_index == src_index) {
+        copy_on_device(dst, src, nbytes, dst_index);
+        return;
+    }
+    DeviceGuard guard(dst_index);
+    musaStream_t s = stream(dst_index);
+    musaError_t st = musaMemcpyPeerAsync(dst, dst_index, src, src_index, nbytes, s);
+    if (st == musaSuccess) {
+        TP_MUSA_CHECK(musaStreamSynchronize(s));
+        return;
+    }
+    (void)musaGetLastError();
+    std::unique_ptr<char[]> bounce(new char[nbytes]);
+    copy_to_host(bounce.get(), src, nbytes, src_index, false);
+    copy_to_device(dst, bounce.get(), nbytes, dst_index, false);
 }
 
 } // namespace musa

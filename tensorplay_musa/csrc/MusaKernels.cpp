@@ -1,4 +1,5 @@
 #include "MusaKernels.h"
+#include "Mudnn.h"
 
 #include <algorithm>
 #include <cstring>
@@ -74,10 +75,15 @@ void strided_copy(const Tensor& dst, const Tensor& src) {
     }
     DeviceGuard guard(index);
     const auto code = dtype_code(dst.dtype());
-    TP_CHECK(code.has_value(), "MUSA strided copy: dtype ", toString(dst.dtype()),
-             " has no device kernel");
-    check_launch(tp_musa_copy_strided(dst.data_ptr(), src.data_ptr(), *code, g, stream(index)),
-                 "copy_strided");
+    if (code.has_value()) {
+        check_launch(tp_musa_copy_strided(dst.data_ptr(), src.data_ptr(), *code, g, stream(index)),
+                     "copy_strided");
+    } else {
+        check_launch(tp_musa_copy_bytes(dst.data_ptr(), src.data_ptr(),
+                                        static_cast<int>(elementSize(dst.dtype())), g,
+                                        stream(index)),
+                     "copy_bytes");
+    }
 }
 
 Tensor contiguous_on_device(const Tensor& t) {
@@ -194,6 +200,46 @@ Geo make_geo(const Tensor& a, const Tensor& out) {
 void check_launch(int status, const char* name) {
     TP_CHECK(status == 0, "MUSA kernel launch failed (", name, "): ",
              musaGetErrorName(static_cast<musaError_t>(status)));
+}
+
+bool is_dense_channels_last(const Tensor& t) {
+    if (!is_channels_last(t)) return false;
+    const int64_t n = t.numel();
+    if (n == 0) return true;
+    if (t.unsafeGetTensorImpl()->storage_offset() != 0) return false;
+    const auto sz = t.sizes();
+    const auto st = t.strides();
+    int64_t max_offset = 0;
+    for (size_t d = 0; d < sz.size(); ++d) {
+        if (sz[d] > 1) max_offset += (sz[d] - 1) * st[d];
+    }
+    return max_offset == n - 1;
+}
+
+Tensor empty_on_format(const std::vector<int64_t>& sizes, DType dtype, int index,
+                       MemoryFormat fmt) {
+    if ((fmt == MemoryFormat::ChannelsLast && sizes.size() == 4) ||
+        (fmt == MemoryFormat::ChannelsLast3d && sizes.size() == 5)) {
+        int64_t numel = 1;
+        for (int64_t d : sizes) numel *= d;
+        const Device placed(DeviceType::PrivateUse1, index);
+        Storage storage(static_cast<size_t>(numel) * elementSize(dtype), allocator(), placed);
+        return Tensor(std::move(storage), sizes, get_channels_last_strides(sizes), dtype);
+    }
+    return empty_on(sizes, dtype, index);
+}
+
+Tensor empty_like_layout_on(const Tensor& ref, const std::vector<int64_t>& sizes, DType dtype,
+                            int index) {
+    if (is_dense_channels_last(ref) && ref.sizes().vec() == sizes) {
+        if (sizes.size() == 4) {
+            return empty_on_format(sizes, dtype, index, MemoryFormat::ChannelsLast);
+        }
+        if (sizes.size() == 5) {
+            return empty_on_format(sizes, dtype, index, MemoryFormat::ChannelsLast3d);
+        }
+    }
+    return empty_on(sizes, dtype, index);
 }
 
 } // namespace musa

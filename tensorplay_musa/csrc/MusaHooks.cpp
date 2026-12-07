@@ -1,9 +1,9 @@
 // Device-level hooks for the MUSA slot: device count, current device,
-// synchronization, byte copies and memory information.
+// synchronization, peer-aware byte copies, pinned-pointer queries, and memory info.
 
 #include <cstring>
-#include <memory>
 
+#include "MusaAllocator.h"
 #include "MusaRuntime.h"
 #include "PrivateUse1Hooks.h"
 
@@ -30,18 +30,11 @@ struct MusaHooks final : PrivateUse1HooksInterface {
         if (dst_musa && src_musa) {
             const int dst_index = index_of(dst_device);
             const int src_index = index_of(src_device);
-            if (dst_index == src_index) {
-                copy_on_device(dst, src, nbytes, dst_index);
-                return;
-            }
-            // Between two cards: through the host.
-            std::unique_ptr<char[]> bounce(new char[nbytes]);
-            copy_to_host(bounce.get(), src, nbytes, src_index);
-            copy_to_device(dst, bounce.get(), nbytes, dst_index);
+            copy_peer_to_peer(dst, dst_index, src, src_index, nbytes);
         } else if (dst_musa) {
-            copy_to_device(dst, src, nbytes, index_of(dst_device));
+            copy_to_device(dst, src, nbytes, index_of(dst_device), false);
         } else if (src_musa) {
-            copy_to_host(dst, src, nbytes, index_of(src_device));
+            copy_to_host(dst, src, nbytes, index_of(src_device), false);
         } else {
             std::memcpy(dst, src, nbytes);
         }
@@ -52,6 +45,10 @@ struct MusaHooks final : PrivateUse1HooksInterface {
         size_t free_bytes = 0, total_bytes = 0;
         TP_MUSA_CHECK(musaMemGetInfo(&free_bytes, &total_bytes));
         return {free_bytes, total_bytes};
+    }
+
+    bool is_pinned_ptr(const void* data) const override {
+        return musa::is_pinned_host_ptr(data);
     }
 };
 

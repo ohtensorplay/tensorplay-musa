@@ -19,13 +19,14 @@ communicator is the user's responsibility, exactly as with the CUDA backend.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import functools
 from typing import Any, List
 
 from . import _library
 
-__all__ = ["is_available"]
+__all__ = ["is_available", "coalescing_manager", "all_reduce_premul_sum", "comm_get_async_error"]
 
 
 # ---------------------------------------------------------------------------
@@ -36,12 +37,16 @@ __all__ = ["is_available"]
 # two places.
 _DTYPE_CODES = {
     "uint8": 0,
+    "bool": 0,
     "int32": 1,
     "int64": 2,
     "float16": 3,
     "float32": 4,
     "float64": 5,
     "bfloat16": 6,
+    "int8": 7,
+    "uint32": 8,
+    "uint64": 9,
 }
 
 # tensorplay.distributed.ReduceOp value -> (MCCL reduction code, post-scale).
@@ -75,8 +80,15 @@ def _bindings():
                                        ctypes.POINTER(ptr)])
     declare("tp_musa_mccl_comm_destroy", [ptr])
     declare("tp_musa_mccl_comm_abort", [ptr])
+    declare("tp_musa_mccl_comm_get_async_error", [ptr])
     declare("tp_musa_mccl_comm_rank", [ptr, ctypes.POINTER(ctypes.c_int)])
     declare("tp_musa_mccl_comm_count", [ptr, ctypes.POINTER(ctypes.c_int)])
+    declare("tp_musa_mccl_comm_stream", [ctypes.c_int], ptr)
+    declare("tp_musa_mccl_record_done", [ctypes.c_int], ptr)
+    declare("tp_musa_mccl_wait_on_compute_stream", [ctypes.c_int, ptr])
+    declare("tp_musa_mccl_event_query", [ptr])
+    declare("tp_musa_mccl_event_sync", [ptr])
+    declare("tp_musa_mccl_event_destroy", [ptr], None)
     declare("tp_musa_mccl_all_reduce", [ptr, ptr, size, ctypes.c_int, ctypes.c_int,
                                         ctypes.c_int, ptr])
     declare("tp_musa_mccl_broadcast", [ptr, ptr, size, ctypes.c_int, ctypes.c_int,
@@ -92,6 +104,9 @@ def _bindings():
     declare("tp_musa_mccl_group_end", [])
     declare("tp_musa_mccl_synchronize", [ctypes.c_int])
     declare("tp_musa_mccl_stream_idle", [ctypes.c_int])
+    declare("tp_musa_mccl_all_reduce_premul_sum",
+            [ptr, ptr, size, ctypes.c_int, ctypes.c_double, ctypes.c_int, ptr])
+    declare("tp_musa_mccl_comm_get_async_error", [ptr])
     declare("tp_musa_mccl_last_error", [], ctypes.c_char_p)
     return lib
 
@@ -123,34 +138,127 @@ def _flat(tensor):
 
 
 class _McclWork:
-    """Handle for a collective that the device stream has not drained yet."""
+    """Async handle for a collective running on the dedicated MCCL stream.
 
-    def __init__(self, device: int, done=None) -> None:
+    ``wait()`` orders the caller's active compute stream after the collective's
+    completion event without stalling the host (true compute-comm overlap),
+    and runs any deferred post-collective callback (such as AVG scaling or
+    unpacking) on that ordered stream.
+    """
+
+    def __init__(
+        self,
+        device: int,
+        comm=None,
+        done=None,
+        keepalive=(),
+        sync_host: bool = False,
+    ) -> None:
         self._device = device
+        self._comm = comm
         self._done = done
+        self._keepalive = tuple(keepalive)
+        self._sync_host = sync_host
         self._finished = False
+        self._event = _bindings().tp_musa_mccl_record_done(device)
 
     def _finish(self) -> None:
         if not self._finished:
             self._finished = True
             if self._done is not None:
                 self._done()
+            self._keepalive = ()
 
     def is_completed(self) -> bool:
         if self._finished:
             return True
-        completed = _bindings().tp_musa_mccl_stream_idle(self._device) == 1
+        lib = _bindings()
+        completed = (
+            lib.tp_musa_mccl_event_query(self._event) == 1
+            if self._event
+            else lib.tp_musa_mccl_stream_idle(self._device) == 1
+        )
         if completed:
             self._finish()
         return completed
 
     def wait(self, timeout=None) -> bool:
-        _check(_bindings().tp_musa_mccl_synchronize(self._device))
+        lib = _bindings()
+        if self._comm is not None:
+            _check(lib.tp_musa_mccl_comm_get_async_error(self._comm))
+        if self._event:
+            _check(lib.tp_musa_mccl_wait_on_compute_stream(self._device, self._event))
+            if self._sync_host:
+                _check(lib.tp_musa_mccl_event_sync(self._event))
+        else:
+            _check(lib.tp_musa_mccl_synchronize(self._device))
         self._finish()
         return True
 
     def abort(self) -> None:
-        raise RuntimeError("abort is unavailable for MCCL work")
+        if self._comm is not None:
+            _check(_bindings().tp_musa_mccl_comm_abort(self._comm))
+        else:
+            raise RuntimeError("abort is unavailable without an active MCCL communicator")
+
+    def __del__(self) -> None:
+        ev = getattr(self, "_event", None)
+        if ev:
+            try:
+                _bindings().tp_musa_mccl_event_destroy(ev)
+            except Exception:
+                pass
+            self._event = None
+
+
+@contextlib.contextmanager
+def coalescing_manager():
+    """Batch multiple MCCL collectives issued inside the block into one group."""
+    lib = _bindings()
+    _check(lib.tp_musa_mccl_group_start())
+    try:
+        yield
+    finally:
+        _check(lib.tp_musa_mccl_group_end())
+
+
+def all_reduce_premul_sum(tensor, factor: float, group=None):
+    """Run an in-place MCCL AllReduce using ``mcclRedOpCreatePreMulSum``."""
+    import tensorplay.distributed as dist
+    pg = group if group is not None else dist.distributed_c10d._get_default_group()
+    backend = getattr(pg, "_device_backend", None)
+    if backend is None or not isinstance(backend, _McclProcessGroup):
+        tensor.mul_(factor)
+        return dist.all_reduce(tensor, op=dist.ReduceOp.SUM, group=group)
+    backend.ensure()
+    count = int(tensor.numel())
+    if count:
+        rc = _bindings().tp_musa_mccl_all_reduce_premul_sum(
+            _handle(tensor), _handle(tensor), count, _dtype_code(tensor),
+            float(factor), backend._device, backend._comm
+        )
+        if rc == -2:
+            tensor.mul_(factor)
+            _check(_bindings().tp_musa_mccl_all_reduce(
+                _handle(tensor), _handle(tensor), count, _dtype_code(tensor),
+                0, backend._device, backend._comm
+            ))
+        else:
+            _check(rc)
+    return backend._work(keepalive=(tensor,))
+
+
+def comm_get_async_error(group=None) -> int:
+    """Query ``mcclCommGetAsyncError`` on the MCCL communicator (0 == mcclSuccess)."""
+    import tensorplay.distributed as dist
+    pg = group if group is not None else dist.distributed_c10d._get_default_group()
+    backend = getattr(pg, "_device_backend", None)
+    if backend is None or not isinstance(backend, _McclProcessGroup):
+        return 0
+    backend.ensure()
+    code = _bindings().tp_musa_mccl_comm_get_async_error(backend._comm)
+    _check(code)
+    return int(code)
 
 
 class _McclProcessGroup:
@@ -203,8 +311,14 @@ class _McclProcessGroup:
     def set_timeout(self, timeout_ms: int) -> None:
         self._timeout_s = timeout_ms / 1000.0
 
-    def _work(self) -> _McclWork:
-        return _McclWork(self._device)
+    def _work(self, done=None, keepalive=(), sync_host: bool = False) -> _McclWork:
+        return _McclWork(
+            self._device,
+            comm=self._comm,
+            done=done,
+            keepalive=keepalive,
+            sync_host=sync_host,
+        )
 
     def _barrier_tensor(self):
         import tensorplay as tp
@@ -236,8 +350,8 @@ class _McclProcessGroup:
                                                count, _dtype_code(tensor), code,
                                                self._device, self._comm))
             if scale != 1.0:
-                tensor.mul_(scale)
-        return self._work()
+                return self._work(done=lambda: tensor.mul_(scale), keepalive=(tensor,))
+        return self._work(keepalive=(tensor,))
 
     def allreduce_coalesced(self, tensors: List[Any], op: int, timeout_ms: int):
         self.ensure()
@@ -252,10 +366,13 @@ class _McclProcessGroup:
                                                count, _dtype_code(tensor), code,
                                                self._device, self._comm))
         _check(lib.tp_musa_mccl_group_end())
+        done = None
         if scale != 1.0:
-            for tensor in tensors:
-                tensor.mul_(scale)
-        return self._work()
+            def _scale():
+                for tensor in tensors:
+                    tensor.mul_(scale)
+            done = _scale
+        return self._work(done=done, keepalive=tensors)
 
     def broadcast(self, tensors: List[Any], root: int, root_tensor: int,
                   timeout_ms: int):
@@ -274,13 +391,14 @@ class _McclProcessGroup:
         tensor = tensors[0]
         code, scale = self._reduction(int(op))
         count = int(tensor.numel())
+        done = None
         if count:
             _check(_bindings().tp_musa_mccl_reduce(
                 _handle(tensor), _handle(tensor), count, _dtype_code(tensor),
                 code, root, self._device, self._comm))
             if scale != 1.0 and self._pg.rank() == root:
-                tensor.mul_(scale)
-        return self._work()
+                done = lambda: tensor.mul_(scale)
+        return self._work(done=done, keepalive=(tensor,))
 
     def _into_buffer(self, chunks):
         """A dense buffer holding ``chunks`` end to end."""
@@ -305,12 +423,14 @@ class _McclProcessGroup:
             _check(_bindings().tp_musa_mccl_all_gather(
                 _handle(tensor), _handle(flat), count, _dtype_code(tensor),
                 self._device, self._comm))
-            offset = 0
-            for output in outputs:
-                n = int(output.numel())
-                if n:
-                    output.copy_(flat.narrow(0, offset, n).reshape(output.shape))
-                offset += n
+            def _unpack():
+                offset = 0
+                for output in outputs:
+                    n = int(output.numel())
+                    if n:
+                        output.copy_(flat.narrow(0, offset, n).reshape(output.shape))
+                    offset += n
+            return self._work(done=_unpack, keepalive=(tensor, flat, *outputs))
         return self._work()
 
     def all_gather_single(self, output, input_tensor, timeout_ms: int):
@@ -369,8 +489,8 @@ class _McclProcessGroup:
             _check(_bindings().tp_musa_mccl_reduce_scatter(
                 _handle(send), _handle(output), count, _dtype_code(output),
                 code, self._device, self._comm))
-            if scale != 1.0:
-                output.mul_(scale)
+            done = (lambda: output.mul_(scale)) if scale != 1.0 else None
+            return self._work(done=done, keepalive=(send, output))
         return self._work()
 
     def reduce_scatter_single(self, output, input_tensor, op: int, timeout_ms: int):
@@ -381,8 +501,8 @@ class _McclProcessGroup:
             _check(_bindings().tp_musa_mccl_reduce_scatter(
                 _handle(input_tensor), _handle(output), count,
                 _dtype_code(output), code, self._device, self._comm))
-            if scale != 1.0:
-                output.mul_(scale)
+            done = (lambda: output.mul_(scale)) if scale != 1.0 else None
+            return self._work(done=done, keepalive=(input_tensor, output))
         return self._work()
 
     def reduce_scatter_single_coalesced(self, outputs: List[Any],
@@ -398,10 +518,13 @@ class _McclProcessGroup:
                 _handle(input_tensor), _handle(output), count,
                 _dtype_code(output), code, self._device, self._comm))
         _check(_bindings().tp_musa_mccl_group_end())
+        done = None
         if scale != 1.0:
-            for output in outputs:
-                output.mul_(scale)
-        return self._work()
+            def _scale():
+                for output in outputs:
+                    output.mul_(scale)
+            done = _scale
+        return self._work(done=done, keepalive=(*inputs, *outputs))
 
     # -- gather / scatter built on the point-to-point primitives -----------
     def gather(self, output_lists, input_tensors: List[Any], root: int,
@@ -501,12 +624,13 @@ class _McclProcessGroup:
                         _handle(flat_out.narrow(0, out_offsets[peer], out_counts[peer])),
                         out_counts[peer], dtype, peer, self._device, self._comm))
             _check(lib.tp_musa_mccl_group_end())
-        # The self exchange never leaves the device.
-        if in_counts[rank] and out_counts[rank]:
-            flat_out.narrow(0, out_offsets[rank], out_counts[rank]).copy_(
-                flat_in.narrow(0, in_offsets[rank], in_counts[rank]))
-        self._write_back(output, flat_out)
-        return self._work()
+        def _finish_exchange():
+            if in_counts[rank] and out_counts[rank]:
+                flat_out.narrow(0, out_offsets[rank], out_counts[rank]).copy_(
+                    flat_in.narrow(0, in_offsets[rank], in_counts[rank]))
+            self._write_back(output, flat_out)
+
+        return self._work(done=_finish_exchange, keepalive=(flat_in, flat_out, output))
 
     def alltoall(self, outputs: List[Any], inputs: List[Any], timeout_ms: int):
         self.ensure()
@@ -571,7 +695,7 @@ class _McclProcessGroup:
         _check(_bindings().tp_musa_mccl_all_reduce(
             _handle(flag), _handle(flag), 1, _DTYPE_CODES["float32"], _SUM_CODE,
             self._device, self._comm))
-        return self._work()
+        return self._work(keepalive=(flag,), sync_host=True)
 
     def monitored_barrier(self, timeout_ms: int, wait_all_ranks: bool):
         raise RuntimeError("monitored_barrier is unavailable for MCCL")
@@ -632,3 +756,25 @@ def register() -> None:
         dc.Backend.register_backend("mccl", create_process_group, devices=["musa"],
                                     _backend_type="mccl")
     dc.register_device_backend("mccl", create_process_group)
+
+    # Route batch_isend_irecv on MUSA/MCCL through mcclGroupStart/mcclGroupEnd.
+    orig_batch = getattr(dc, "batch_isend_irecv", None)
+    if orig_batch is not None and not getattr(orig_batch, "_tp_musa_mccl_wrapped", False):
+        def _mccl_batch_isend_irecv(p2p_op_list):
+            uses_musa = any(
+                getattr(getattr(op, "tensor", None), "device", None) is not None
+                and op.tensor.device.type == "musa"
+                for op in p2p_op_list
+            )
+            if uses_musa and is_available():
+                with coalescing_manager():
+                    return orig_batch(p2p_op_list)
+            return orig_batch(p2p_op_list)
+
+        _mccl_batch_isend_irecv._tp_musa_mccl_wrapped = True  # type: ignore[attr-defined]
+        dc.batch_isend_irecv = _mccl_batch_isend_irecv
+        try:
+            import tensorplay.distributed as dist_mod
+            dist_mod.batch_isend_irecv = _mccl_batch_isend_irecv
+        except Exception:
+            pass

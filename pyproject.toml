@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tensorplay-musa"
-version = "0.1.0"
+version = "0.2.0"
 description = "Moore Threads MUSA device backend for TensorPlay"
 requires-python = ">=3.11"
 dependencies = ["tensorplay"]
@@ -40,7 +40,7 @@ musa = "tensorplay_musa:_autoload"
 mccl = "tensorplay_musa.distributed:register"
 
 [tool.setuptools]
-packages = ["tensorplay_musa"]
+packages = ["tensorplay_musa", "tensorplay_musa.utils"]
 
 [tool.setuptools.package-data]
 # Device and host kernel sources ship with the wheel.  The native half builds

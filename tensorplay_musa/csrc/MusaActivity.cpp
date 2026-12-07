@@ -46,6 +46,7 @@ struct Api {
     decltype(&muptiActivityPopExternalCorrelationId) pop = nullptr;
     decltype(&muptiGetTimestamp) timestamp = nullptr;
     decltype(&muptiGetResultString) result_string = nullptr;
+    decltype(&muptiFinalize) finalize = nullptr;
 };
 
 // Buffers MUPTI filled, with their valid sizes.
@@ -211,6 +212,14 @@ public:
 
     std::string last_error() const override { return error_; }
 
+    void shutdown() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (loaded_ && api_.finalize != nullptr) {
+            api_.finalize();
+            loaded_ = false;
+        }
+    }
+
 private:
     bool load() {
         if (loaded_) return true;
@@ -238,6 +247,8 @@ private:
         bind(api_.pop, "muptiActivityPopExternalCorrelationId");
         bind(api_.timestamp, "muptiGetTimestamp");
         bind(api_.result_string, "muptiGetResultString");
+        api_.finalize =
+            reinterpret_cast<decltype(&muptiFinalize)>(dlsym(lib, "muptiFinalize"));
         if (!ok) return false;
         const MUptiResult r = api_.register_callbacks(buffer_requested, buffer_completed);
         if (r != MUPTI_SUCCESS) {
@@ -276,8 +287,13 @@ private:
     std::deque<std::string> names_;  // kernel names, valid until the next start
 };
 
+MuptiCollector* collector_instance() {
+    static auto* c = new MuptiCollector;
+    return c;
+}
+
 [[maybe_unused]] const bool registered = [] {
-    prof::register_privateuse1_activity_hooks(new MuptiCollector);
+    prof::register_privateuse1_activity_hooks(collector_instance());
     return true;
 }();
 
@@ -285,3 +301,7 @@ private:
 
 } // namespace musa
 } // namespace tensorplay
+
+extern "C" void tp_musa_activity_shutdown() {
+    tensorplay::musa::collector_instance()->shutdown();
+}
