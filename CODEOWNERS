@@ -1,0 +1,12 @@
+# Owners of the paths in this repository. Reviews are requested from the
+# matching entry, with the last match winning.
+*                       @lexing-2026
+
+# The native half and the device kernels change device behaviour, so they get
+# the same owner as everything else but are listed to make the boundary
+# explicit for reviewers coming from the TensorPlay side.
+/tensorplay_musa/csrc/  @lexing-2026
+/tensorplay_musa/kernels/ @lexing-2026
+/tensorplay_musa/distributed/ @lexing-2026
+/.github/               @lexing-2026
+/docs/                  @lexing-2026

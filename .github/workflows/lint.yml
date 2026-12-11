@@ -1,0 +1,37 @@
+name: lint
+
+# Static gate for the Python sources. The rule set lives in [tool.ruff] in
+# pyproject.toml and mirrors the core TensorPlay repository: correctness rules
+# only, so a backend checkout stays diff-compatible with the style it mirrors.
+
+on:
+  pull_request:
+    branches-ignore:
+      - nightly
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref_name }}
+  cancel-in-progress: true
+
+permissions: read-all
+
+jobs:
+  lint:
+    name: ruff-lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          show-progress: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: python -m pip install --disable-pip-version-check ruff==0.16.8
+      - name: Lint
+        run: ruff check .

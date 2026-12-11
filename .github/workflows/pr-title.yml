@@ -1,0 +1,40 @@
+name: pr-title
+
+# The PR title becomes the squash-commit subject, so it has to read as
+# ``type(scope): summary`` with the same shape the core repository uses.
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions: read-all
+
+jobs:
+  shape:
+    name: conventional-commit-title
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import sys
+
+          title = os.environ["TITLE"].strip()
+          pattern = re.compile(
+              r"^(build|chore|ci|docs|feat|fix|perf|refactor|release|revert|style|test)"
+              r"(\([a-z0-9_,\-/ ]+\))?!?: \S.*$"
+          )
+          if not pattern.match(title):
+              print(
+                  "PR title must look like 'type(scope): summary', e.g. "
+                  "'fix(kernels): guard the empty stride'."
+              )
+              print(f"got: {title!r}")
+              sys.exit(1)
+          print(f"ok: {title}")
+          PY
