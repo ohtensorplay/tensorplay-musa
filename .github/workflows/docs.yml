@@ -55,26 +55,37 @@ jobs:
           print(f"version={meta['project']['version']}")
           PY
 
-      - name: Import the pages
-        working-directory: website
-        run: |
-          node scripts/import-backend-docs.mjs \
-            --id musa \
-            --label "Moore Threads MUSA" \
-            --repo "${{ github.repository }}" \
-            --build "${RUNNER_TEMP}/site" \
-            --version "${{ steps.version.outputs.version }}"
-
-      - name: Commit and push when content changed
+      - name: Publish
+        # The site repository is shared by every backend, so two backends can
+        # finish at once; the loser of that race regenerates its pages on top of
+        # the winner's commit instead of force-pushing over it.
         working-directory: website
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A content/docs-html/backends/musa content/docs-html/manifest.json public/docs/backends/musa
-          if git diff --cached --quiet; then
-            echo "No documentation changes to publish"
-            exit 0
-          fi
-          git commit -m "chore(website): publish musa docs from ${GITHUB_REPOSITORY}@${GITHUB_SHA:0:8}"
-          git push
+          for attempt in 1 2 3 4 5; do
+            git fetch --quiet origin main
+            git reset --quiet --hard origin/main
+            node scripts/import-backend-docs.mjs \
+              --id musa \
+              --label "Moore Threads MUSA" \
+              --repo "${{ github.repository }}" \
+              --build "${{ runner.temp }}/site" \
+              --version "${{ steps.version.outputs.version }}"
+            git add -A content/docs-html/backends/musa content/docs-html/manifest.json public/docs/backends/musa
+            if git diff --cached --quiet; then
+              echo "No documentation changes to publish"
+              exit 0
+            fi
+            git commit --quiet -m "chore(website): publish musa docs from ${{ github.repository }}@${{ github.sha }}"
+            if git push --quiet origin HEAD:main; then
+              echo "Published"
+              exit 0
+            fi
+            echo "push rejected, retrying ($attempt/5)"
+            git reset --hard origin/main >/dev/null
+            sleep $((attempt * 5))
+          done
+          echo "gave up after 5 attempts" >&2
+          exit 1
