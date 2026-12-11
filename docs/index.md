@@ -3,6 +3,9 @@
 TensorPlay's Moore Threads MUSA backend: a native, out-of-tree device backend
 that fills TensorPlay's `PrivateUse1` slot for MTT GPUs through the MUSA SDK.
 
+This manual is also published at <https://www.tensorplay.cn/docs/backends/musa/>,
+beside the core reference.
+
 ```python
 import tensorplay as tp
 import tensorplay_musa            # compiles the native part on first load
