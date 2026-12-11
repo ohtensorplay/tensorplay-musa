@@ -2,14 +2,15 @@ import pytest
 import tensorplay as tp
 import tensorplay_musa
 
+if not tensorplay_musa.available():
+    pytest.skip("MUSA SDK not installed", allow_module_level=True)
+
 tensorplay_musa.load()
+if not tp.musa.is_available():
+    pytest.skip("MUSA device not available", allow_module_level=True)
 
-import tensorplay_musa.compile as musa_compile
-from tensorplay_musa import _stax_autotune
-
-pytestmark = pytest.mark.skipif(
-    not tp.musa.is_available(), reason="MUSA device not available"
-)
+import tensorplay_musa.compile as musa_compile  # noqa: E402
+from tensorplay_musa import _stax_autotune  # noqa: E402
 
 
 def _max_diff(a: tp.Tensor, b: tp.Tensor) -> float:

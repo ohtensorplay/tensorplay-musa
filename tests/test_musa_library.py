@@ -9,7 +9,15 @@ try:
 except Exception:  # noqa: BLE001 - a checkout without the runtime built
     pytest.skip("tensorplay runtime not importable", allow_module_level=True)
 
+import tensorplay_musa
 from tensorplay_musa import library
+
+_SDK_PRESENT = tensorplay_musa.available()
+_DEVICE_PRESENT = False
+if _SDK_PRESENT:
+    if not tensorplay_musa.is_loaded():
+        tensorplay_musa.load()
+    _DEVICE_PRESENT = tp.musa.is_available()
 
 
 def test_device_spellings_and_normalisation():
@@ -23,6 +31,7 @@ def test_device_spellings_and_normalisation():
     assert library.normalize_device_types(["musa", "cpu"]) == ["PrivateUse1", "cpu"]
 
 
+@pytest.mark.skipif(not _DEVICE_PRESENT, reason="MUSA device not available")
 def test_kernel_defaults_to_the_musa_slot():
     @library.custom_op("tpmusa_test::plus_one", mutates_args=())
     def plus_one(x: tp.Tensor) -> tp.Tensor:
@@ -39,6 +48,7 @@ def test_kernel_defaults_to_the_musa_slot():
     assert seen == ["musa"]
 
 
+@pytest.mark.skipif(not _DEVICE_PRESENT, reason="MUSA device not available")
 def test_musa_op_is_device_only():
     @library.musa_op("tpmusa_test::musa_only", mutates_args=())
     def musa_only(x: tp.Tensor) -> tp.Tensor:
