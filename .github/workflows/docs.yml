@@ -1,0 +1,80 @@
+name: docs
+
+# Builds this backend's documentation and publishes it into the TensorPlay
+# documentation site, under /docs/backends/musa/. The site repository holds the
+# generated pages, so this job needs write access to it: WEBSITE_DEPLOY_TOKEN
+# is a fine-grained token limited to lexing-2026/TensorPlay-website.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "mkdocs.yml"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build the site
+        run: |
+          python -m pip install --disable-pip-version-check mkdocs-material
+          mkdocs build --strict --site-dir "${RUNNER_TEMP}/site"
+
+      - name: Check out the documentation site
+        uses: actions/checkout@v7
+        with:
+          repository: lexing-2026/TensorPlay-website
+          token: ${{ secrets.WEBSITE_DEPLOY_TOKEN }}
+          path: website
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Read the package version
+        id: version
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import pathlib, tomllib
+          meta = tomllib.loads(pathlib.Path("pyproject.toml").read_text())
+          print(f"version={meta['project']['version']}")
+          PY
+
+      - name: Import the pages
+        working-directory: website
+        run: |
+          node scripts/import-backend-docs.mjs \
+            --id musa \
+            --label "Moore Threads MUSA" \
+            --repo "${{ github.repository }}" \
+            --build "${RUNNER_TEMP}/site" \
+            --version "${{ steps.version.outputs.version }}"
+
+      - name: Commit and push when content changed
+        working-directory: website
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A content/docs-html/backends/musa content/docs-html/manifest.json public/docs/backends/musa
+          if git diff --cached --quiet; then
+            echo "No documentation changes to publish"
+            exit 0
+          fi
+          git commit -m "chore(website): publish musa docs from ${GITHUB_REPOSITORY}@${GITHUB_SHA:0:8}"
+          git push

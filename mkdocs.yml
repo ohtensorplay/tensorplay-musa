@@ -1,0 +1,46 @@
+site_name: tensorplay-musa
+site_description: Moore Threads MUSA device backend for TensorPlay
+site_url: https://ohtensorplay.github.io/tensorplay-musa/
+repo_url: https://github.com/ohtensorplay/tensorplay-musa
+repo_name: ohtensorplay/tensorplay-musa
+edit_uri: edit/main/docs/
+
+docs_dir: docs
+
+# The published copy lives in the TensorPlay documentation site under
+# /docs/backends/musa/; this build is also the GitHub Pages fallback.
+
+theme:
+  name: material
+  language: en
+  features:
+    - navigation.instant
+    - navigation.sections
+    - content.code.copy
+    - content.action.edit
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+
+nav:
+  - Overview: index.md
+  - Installation: installation.md
+  - Capabilities: capabilities.md
+  - Contributing: https://github.com/ohtensorplay/tensorplay-musa/blob/main/CONTRIBUTING.md
