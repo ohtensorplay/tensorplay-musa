@@ -5,7 +5,8 @@
 <h1 align="center">tensorplay-musa</h1>
 
 <p align="center">
-  Moore Threads <b>MUSA</b> device backend for <a href="https://github.com/lexing-2026/TensorPlay">TensorPlay</a>
+  Moore Threads <b>MUSA</b> native backend for <a href="https://github.com/bluemoon-o2/TensorPlay">TensorPlay</a> — part of the <a href="https://www.tensorplay.cn/">TensorPlay Mega</a> ecosystem.<br>
+  <sub>Travel light. Reach the frontier.</sub>
 </p>
 
 <p align="center">
@@ -15,7 +16,13 @@
   <a href="https://github.com/ohtensorplay/tensorplay-musa/actions/workflows/lint.yml"><img src="https://img.shields.io/github/actions/workflow/status/ohtensorplay/tensorplay-musa/lint.yml?style=flat-square&label=lint" alt="lint"></a>
 </p>
 
-<p align="center"><a href="./README.md"><strong>English</strong></a> · <a href="./README.zh.md">中文</a></p>
+<p align="center">
+  <a href="./README.md"><strong>English</strong></a> ·
+  <a href="./README.zh.md">中文</a> ·
+  <a href="https://www.tensorplay.cn/docs/backends/musa/">Backend Manual</a> ·
+  <a href="https://www.tensorplay.cn/">Website</a> ·
+  <a href="https://mega.tensorplay.cn/">MegaHub</a>
+</p>
 
 ---
 
@@ -207,4 +214,4 @@ All 445 tests (`test_musa.py`, `test_musa_distributed.py`, and
 Threads Technology Co., Ltd.; this project is not affiliated with or endorsed
 by Moore Threads.
 
-[Adding a device backend]: https://github.com/lexing-2026/TensorPlay/blob/main/docs/source/notes/backends.md
+[Adding a device backend]: https://github.com/bluemoon-o2/TensorPlay/blob/main/docs/source/notes/backends.md

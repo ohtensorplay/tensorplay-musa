@@ -5,7 +5,8 @@
 <h1 align="center">tensorplay-musa</h1>
 
 <p align="center">
-  <a href="https://github.com/lexing-2026/TensorPlay">TensorPlay</a> 的摩尔线程 <b>MUSA</b> 设备后端
+  <a href="https://github.com/bluemoon-o2/TensorPlay">TensorPlay</a> 的摩尔线程 <b>MUSA</b> 原生加速后端 —— 隶属 <a href="https://www.tensorplay.cn/zh-CN/">TensorPlay Mega</a> 开放全栈。<br>
+  <sub>轻装上阵，直抵前沿。</sub>
 </p>
 
 <p align="center">
@@ -13,7 +14,13 @@
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python"></a>
 </p>
 
-<p align="center"><a href="./README.md">English</a> · <a href="./README.zh.md"><strong>中文</strong></a></p>
+<p align="center">
+  <a href="./README.md">English</a> ·
+  <a href="./README.zh.md"><strong>中文</strong></a> ·
+  <a href="https://www.tensorplay.cn/docs/backends/musa/">后端手册</a> ·
+  <a href="https://www.tensorplay.cn/zh-CN/">官网</a> ·
+  <a href="https://mega.tensorplay.cn/">MegaHub</a>
+</p>
 
 ---
 
@@ -212,4 +219,4 @@ MTT S4000 实机通过。
 [Apache License 2.0](LICENSE)。Moore Threads、MUSA 是摩尔线程（Moore Threads
 Technology Co., Ltd.）的商标；本项目与摩尔线程无从属关系，亦未获其背书。
 
-[Adding a device backend]: https://github.com/lexing-2026/TensorPlay/blob/main/docs/source/notes/backends.md
+[Adding a device backend]: https://github.com/bluemoon-o2/TensorPlay/blob/main/docs/source/notes/backends.md

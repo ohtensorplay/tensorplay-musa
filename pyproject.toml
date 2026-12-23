@@ -29,7 +29,7 @@ dev = ["pytest"]
 [project.urls]
 Homepage = "https://github.com/ohtensorplay/tensorplay-musa"
 Repository = "https://github.com/ohtensorplay/tensorplay-musa"
-TensorPlay = "https://github.com/lexing-2026/TensorPlay"
+TensorPlay = "https://github.com/bluemoon-o2/TensorPlay"
 
 # `import tensorplay` loads the backend when the MUSA SDK is present.
 [project.entry-points."tensorplay.backends"]
