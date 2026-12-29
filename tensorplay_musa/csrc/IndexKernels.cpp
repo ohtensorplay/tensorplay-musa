@@ -522,9 +522,140 @@ Tensor take_kernel(const Tensor& self, const Tensor& index) {
     return out.reshape(out_shape);
 }
 
+// Native GPU implementation of index.Tensor covering single-axis integer
+// indexing (1D or N-D index, negative indices wrapped), single boolean mask
+// indexing, and leading-dimension multi-tensor integer indexing.
+std::optional<Tensor> index_tensor_native(const Tensor& self,
+                                          const std::vector<std::optional<Tensor>>& indices) {
+    if (!index_device_ok(self)) return std::nullopt;
+    const int dev = index_of(self.device());
+    const auto code = dtype_code(self.dtype());
+    if (!code) return std::nullopt;
+
+    std::vector<int64_t> active_axes;
+    active_axes.reserve(indices.size());
+    for (size_t i = 0; i < indices.size(); ++i) {
+        if (indices[i].has_value() && indices[i]->defined()) {
+            active_axes.push_back(static_cast<int64_t>(i));
+        }
+    }
+    if (active_axes.empty()) return self;
+
+    // Case 1: single boolean/uint8 mask matching self shape.
+    if (active_axes.size() == 1 && active_axes[0] == 0) {
+        const Tensor& idx = *indices[0];
+        if (mask_dtype_ok(idx.dtype()) && idx.device().is_privateuse1() &&
+            index_of(idx.device()) == dev && idx.sizes().vec() == self.sizes().vec()) {
+            return masked_select_kernel(self, idx);
+        }
+    }
+
+    // Case 2: single integer index tensor at axis d (arbitrary index rank).
+    if (active_axes.size() == 1) {
+        const int64_t axis = active_axes[0];
+        if (axis >= self.dim()) return std::nullopt;
+        const Tensor& idx = *indices[static_cast<size_t>(axis)];
+        if (!index_device_ok(idx) || index_of(idx.device()) != dev ||
+            !index_dtype_ok(idx.dtype())) {
+            return std::nullopt;
+        }
+        const auto idx_code = dtype_code(idx.dtype());
+        if (!idx_code) return std::nullopt;
+
+        const Tensor source = contiguous_on_device(self);
+        const Tensor flat_idx = contiguous_on_device(idx).reshape({idx.numel()});
+        std::vector<int64_t> flat_shape = source.sizes().vec();
+        flat_shape[static_cast<size_t>(axis)] = flat_idx.numel();
+        Tensor out_flat = empty_on(flat_shape, source.dtype(), dev);
+        if (out_flat.numel() > 0) {
+            const Geo g = selection_geo(source, out_flat);
+            DeviceGuard guard(dev);
+            check_launch(tp_musa_index_select(out_flat.data_ptr(), source.data_ptr(),
+                                              flat_idx.data_ptr(), *code, *idx_code,
+                                              static_cast<int>(axis), source.size(axis), g,
+                                              stream(dev)),
+                         "index.Tensor");
+        }
+        // Replace axis with idx.sizes().
+        std::vector<int64_t> final_shape;
+        final_shape.reserve(static_cast<size_t>(self.dim() - 1 + idx.dim()));
+        for (int64_t d = 0; d < axis; ++d) final_shape.push_back(self.size(d));
+        for (int64_t d = 0; d < idx.dim(); ++d) final_shape.push_back(idx.size(d));
+        for (int64_t d = axis + 1; d < self.dim(); ++d) final_shape.push_back(self.size(d));
+        return out_flat.reshape(final_shape);
+    }
+
+    // Case 3: contiguous leading integer index tensors at axes 0..k-1.
+    const int64_t k = static_cast<int64_t>(active_axes.size());
+    if (k <= self.dim()) {
+        bool leading = true;
+        for (int64_t i = 0; i < k; ++i) {
+            if (active_axes[static_cast<size_t>(i)] != i) {
+                leading = false;
+                break;
+            }
+            const Tensor& t = *indices[static_cast<size_t>(i)];
+            if (!index_device_ok(t) || index_of(t.device()) != dev || !index_dtype_ok(t.dtype())) {
+                leading = false;
+                break;
+            }
+        }
+        if (leading) {
+            std::vector<int64_t> bshape = indices[0]->sizes().vec();
+            for (int64_t i = 1; i < k; ++i) {
+                auto next = checked_broadcast(bshape, indices[static_cast<size_t>(i)]->sizes().vec());
+                if (!next) return std::nullopt;
+                bshape = std::move(*next);
+            }
+            // Compute flattened index = sum_{i=0..k-1} wrapped(idx_i) * stride_i.
+            int64_t lead_size = 1;
+            for (int64_t i = 0; i < k; ++i) lead_size *= self.size(i);
+            int64_t stride = lead_size;
+            Tensor flat_idx;
+            for (int64_t i = 0; i < k; ++i) {
+                const int64_t dim_sz = self.size(i);
+                stride /= dim_sz;
+                Tensor idx_i = to_dtype(contiguous_on_device(indices[static_cast<size_t>(i)]->expand(bshape)),
+                                        DType::Int64);
+                Tensor wrapped =
+                    Tensor::where(idx_i.lt(Scalar(int64_t(0))), idx_i.add(Scalar(dim_sz)), idx_i);
+                Tensor contrib = (stride == 1) ? wrapped : wrapped.mul(Scalar(stride));
+                flat_idx = (i == 0) ? contrib : flat_idx.add(contrib);
+            }
+            std::vector<int64_t> src_flat_shape;
+            src_flat_shape.push_back(lead_size);
+            for (int64_t d = k; d < self.dim(); ++d) src_flat_shape.push_back(self.size(d));
+            Tensor src_flat = contiguous_on_device(self).reshape(src_flat_shape);
+            Tensor idx_1d = contiguous_on_device(flat_idx).reshape({flat_idx.numel()});
+            std::vector<int64_t> out_flat_shape = src_flat_shape;
+            out_flat_shape[0] = idx_1d.numel();
+            Tensor out_flat = empty_on(out_flat_shape, self.dtype(), dev);
+            if (out_flat.numel() > 0) {
+                const Geo g = selection_geo(src_flat, out_flat);
+                DeviceGuard guard(dev);
+                check_launch(tp_musa_index_select(out_flat.data_ptr(), src_flat.data_ptr(),
+                                                  idx_1d.data_ptr(), *code, I64, 0, lead_size, g,
+                                                  stream(dev)),
+                             "index.Tensor");
+            }
+            std::vector<int64_t> final_shape = bshape;
+            for (int64_t d = k; d < self.dim(); ++d) final_shape.push_back(self.size(d));
+            return out_flat.reshape(final_shape);
+        }
+    }
+    return std::nullopt;
+}
+
+Tensor index_tensor_kernel(const Tensor& self,
+                           const std::vector<std::optional<Tensor>>& indices) {
+    if (auto r = index_tensor_native(self, indices)) return *r;
+    return audited_host_fallback<"index.Tensor", sig::index__Tensor>(self, indices);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSAIndexKernels) {
+    m.impl("index.Tensor", static_cast<sig::index__Tensor*>(&index_tensor_kernel));
     m.impl("index_select", static_cast<sig::index_select*>(&index_select_kernel));
     m.impl("take", static_cast<sig::take*>(&take_kernel));
     m.impl("gather", static_cast<sig::gather*>(&gather_kernel));

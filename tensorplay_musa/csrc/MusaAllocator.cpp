@@ -69,6 +69,37 @@ size_t segment_alloc_size(size_t size, bool is_small) {
 
 constexpr size_t kExpandableVaWindow = size_t(2) << 30; // 2 GiB VA window per segment
 
+// Temporarily switches the calling thread into Relaxed stream-capture mode so
+// allocator driver calls (musaMalloc/musaFree/musaHostAlloc/VMM/event create)
+// succeed safely while a MUSA Graph capture is active in thread_local or global
+// error mode, then restores the previous capture mode on scope exit.
+class StreamCaptureRelaxedGuard {
+public:
+    StreamCaptureRelaxedGuard() {
+        musaStreamCaptureMode mode = musaStreamCaptureModeRelaxed;
+        if (musaThreadExchangeStreamCaptureMode(&mode) == musaSuccess) {
+            prev_ = mode;
+            active_ = true;
+        } else {
+            (void)musaGetLastError();
+        }
+    }
+    ~StreamCaptureRelaxedGuard() {
+        if (active_) {
+            musaStreamCaptureMode prev = prev_;
+            if (musaThreadExchangeStreamCaptureMode(&prev) != musaSuccess) {
+                (void)musaGetLastError();
+            }
+        }
+    }
+    StreamCaptureRelaxedGuard(const StreamCaptureRelaxedGuard&) = delete;
+    StreamCaptureRelaxedGuard& operator=(const StreamCaptureRelaxedGuard&) = delete;
+
+private:
+    musaStreamCaptureMode prev_ = musaStreamCaptureModeGlobal;
+    bool active_ = false;
+};
+
 bool probe_vmm_device(int index, size_t* out_granularity) {
     DeviceGuard guard(index);
     (void)musaFree(nullptr); // ensure primary MUSA context exists
@@ -453,7 +484,15 @@ public:
         if (pool_id == 0) return;
         std::lock_guard<std::mutex> lock(mutex_);
         auto& state = states_.at(index);
-        synchronize(index);
+        {
+            StreamCaptureRelaxedGuard cap_guard;
+            if (index >= 0 && index < device_count()) {
+                DeviceGuard dev_guard(index);
+                if (musaDeviceSynchronize() != musaSuccess) {
+                    (void)musaGetLastError();
+                }
+            }
+        }
         process_events_locked(index);
         auto release_one = [&](std::unordered_map<uint64_t, BlockPool>& map) {
             auto it = map.find(pool_id);
@@ -563,12 +602,15 @@ private:
     CachingAllocator() : expandable_segments_(env_expandable_segments_default()) {}
 
     static void free_segment_memory(Block* head) {
+        StreamCaptureRelaxedGuard cap_guard;
         if (head->expandable_seg != nullptr) {
             head->expandable_seg->unmap_all();
             delete head->expandable_seg;
             head->expandable_seg = nullptr;
         } else {
-            musaFree(head->ptr);
+            if (musaFree(head->ptr) != musaSuccess) {
+                (void)musaGetLastError();
+            }
         }
     }
     static void release(void* ctx) {
@@ -597,6 +639,7 @@ private:
             state.event_pool.pop_back();
             return e;
         }
+        StreamCaptureRelaxedGuard cap_guard;
         DeviceGuard guard(index);
         musaEvent_t e = nullptr;
         TP_MUSA_CHECK(musaEventCreateWithFlags(&e, musaEventDisableTiming));
@@ -634,7 +677,8 @@ private:
         }
     }
 
-    Block* find_free_block_locked(BlockPool& pool, musaStream_t req_stream, size_t size) const {
+    Block* find_free_block_locked(BlockPool& pool, musaStream_t req_stream, size_t size,
+                                  bool allow_cross_stream) const {
         Block key;
         key.stream = req_stream;
         key.size = size;
@@ -645,6 +689,7 @@ private:
             pool.blocks.erase(it);
             return found;
         }
+        if (!allow_cross_stream) return nullptr;
         // Check if any block from an idle stream fits without blocking.
         for (auto scan = pool.blocks.begin(); scan != pool.blocks.end(); ++scan) {
             Block* cand = *scan;
@@ -664,17 +709,20 @@ private:
     Block* alloc_block(int index, size_t size, musaStream_t req_stream) const {
         std::lock_guard<std::mutex> lock(mutex_);
         auto& state = states_.at(index);
-        process_events_locked(index);
 
         uint64_t pool_id = 0;
         if (auto it = state.active_capture_pools.find(req_stream);
             it != state.active_capture_pools.end()) {
             pool_id = it->second;
         }
+        if (pool_id == 0) {
+            process_events_locked(index);
+        }
         const bool is_small = size <= kSmallSize;
         BlockPool& pool = get_pool_locked(state, is_small, pool_id);
 
-        Block* block = find_free_block_locked(pool, req_stream, size);
+        Block* block = find_free_block_locked(pool, req_stream, size,
+                                              /*allow_cross_stream=*/(pool_id == 0));
         if (block != nullptr) {
             if (block->is_split()) {
                 state.stats.inactive_split_bytes -= static_cast<int64_t>(block->size);
@@ -697,6 +745,7 @@ private:
                                  state.allowed_memory_maximum);
                         if (within_frac && delta_aligned <= cand->expandable_seg->remaining_va()) {
                             size_t mapped = 0;
+                            StreamCaptureRelaxedGuard cap_guard;
                             if (cand->expandable_seg->map_additional(delta_aligned, &mapped)) {
                                 pool.blocks.erase(it);
                                 if (cand->is_split()) {
@@ -722,6 +771,7 @@ private:
                 size_t actual_size = alloc_size;
 
                 auto try_alloc = [&]() -> musaError_t {
+                    StreamCaptureRelaxedGuard cap_guard;
                     if (use_expandable) {
                         if (state.allowed_memory_maximum > 0 &&
                             static_cast<size_t>(state.stats.reserved) + alloc_size >
@@ -984,6 +1034,7 @@ public:
             return ptr;
         }
         void* ptr = nullptr;
+        StreamCaptureRelaxedGuard cap_guard;
         musaError_t st = musaHostAlloc(&ptr, bucket, musaHostAllocDefault);
         if (st != musaSuccess) {
             (void)musaGetLastError();
@@ -1124,7 +1175,12 @@ MemoryStats memory_stats(int index) { return CachingAllocator::instance().stats(
 
 void reset_peak_memory_stats(int index) { CachingAllocator::instance().reset_peak(index); }
 
-void empty_cache() { CachingAllocator::instance().empty_cache(); }
+void clear_sdpa_lse_cache();
+
+void empty_cache() {
+    clear_sdpa_lse_cache();
+    CachingAllocator::instance().empty_cache();
+}
 
 void set_memory_fraction(int index, double fraction) {
     CachingAllocator::instance().set_memory_fraction(index, fraction);

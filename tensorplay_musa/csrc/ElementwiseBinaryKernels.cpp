@@ -78,12 +78,122 @@ DType binary_result_dtype(const Tensor& a, const Tensor& b) {
     return promoteTypes(a.dtype(), b.dtype());
 }
 
+bool same_sizes(IntArrayRef a, IntArrayRef b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i] != b[i]) return false;
+    }
+    return true;
+}
+
 std::optional<Tensor> binary_native(const Tensor& a, const Tensor& b, double alpha, int op,
                                     const std::optional<Tensor>& out) {
     const bool a_m = a.device().is_privateuse1();
     const bool b_m = b.device().is_privateuse1();
     if (!(a_m || is_host_scalar(a)) || !(b_m || is_host_scalar(b))) return std::nullopt;
     if (!a_m && !b_m) return std::nullopt;
+
+    // Fast paths for contiguous same-device same-dtype operands with alpha == 1.0:
+    // avoids broadcast_shape / make_geo heap allocations and dispatches directly to
+    // 128-bit vectorized kernels.
+    if (a_m && b_m && a.dtype() == b.dtype() && a.is_contiguous() && b.is_contiguous() &&
+        !((op == BIN_ADD || op == BIN_SUB) && alpha != 1.0) &&
+        !(op == BIN_DIV && !isFloatingType(a.dtype()))) {
+        const int index = index_of(a.device());
+        if (index_of(b.device()) == index) {
+            const auto code = dtype_code(a.dtype());
+            if (code) {
+                const auto asz = a.sizes();
+                const auto bsz = b.sizes();
+                // 1) Exact same shape -> 128-bit contiguous kernel.
+                if (same_sizes(asz, bsz)) {
+                    Tensor result;
+                    if (out && out->defined()) {
+                        if (out->dtype() == a.dtype() && out->is_contiguous() &&
+                            same_sizes(out->sizes(), asz) && out->device().is_privateuse1() &&
+                            index_of(out->device()) == index) {
+                            result = *out;
+                        }
+                    } else {
+                        result = empty_on(asz.vec(), a.dtype(), index);
+                    }
+                    if (result.defined()) {
+                        const int64_t n = result.numel();
+                        if (n > 0) {
+                            DeviceGuard guard(index);
+                            check_launch(tp_musa_binary_contig(result.data_ptr(), a.data_ptr(),
+                                                               b.data_ptr(), *code, op, n,
+                                                               stream(index)),
+                                         "binary_contig");
+                        }
+                        return result;
+                    }
+                }
+                // 2) Trailing-dim row broadcast: a=[..., cols], b=[cols] (or [1,...,cols]).
+                if (asz.size() >= 2 && bsz.size() >= 1 && bsz.size() <= asz.size() &&
+                    bsz[bsz.size() - 1] == asz[asz.size() - 1] &&
+                    b.numel() == asz[asz.size() - 1] && asz[asz.size() - 1] > 0) {
+                    Tensor result;
+                    if (out && out->defined()) {
+                        if (out->dtype() == a.dtype() && out->is_contiguous() &&
+                            same_sizes(out->sizes(), asz) && out->device().is_privateuse1() &&
+                            index_of(out->device()) == index) {
+                            result = *out;
+                        }
+                    } else {
+                        result = empty_on(asz.vec(), a.dtype(), index);
+                    }
+                    if (result.defined()) {
+                        const int64_t cols = asz[asz.size() - 1];
+                        const int64_t rows = result.numel() / cols;
+                        if (rows > 0 && cols > 0) {
+                            DeviceGuard guard(index);
+                            check_launch(tp_musa_binary_row_broadcast(
+                                             result.data_ptr(), a.data_ptr(), b.data_ptr(), *code,
+                                             op, rows, cols, stream(index)),
+                                         "binary_row_broadcast");
+                        }
+                        return result;
+                    }
+                }
+                // 3) Inner-dim broadcast: a=[..., cols], b=[..., 1] (same leading dims).
+                if (asz.size() >= 2 && bsz.size() == asz.size() &&
+                    bsz[bsz.size() - 1] == 1 && asz[asz.size() - 1] > 1) {
+                    bool lead_match = true;
+                    for (size_t d = 0; d + 1 < asz.size(); ++d) {
+                        if (asz[d] != bsz[d]) {
+                            lead_match = false;
+                            break;
+                        }
+                    }
+                    if (lead_match) {
+                        Tensor result;
+                        if (out && out->defined()) {
+                            if (out->dtype() == a.dtype() && out->is_contiguous() &&
+                                same_sizes(out->sizes(), asz) && out->device().is_privateuse1() &&
+                                index_of(out->device()) == index) {
+                                result = *out;
+                            }
+                        } else {
+                            result = empty_on(asz.vec(), a.dtype(), index);
+                        }
+                        if (result.defined()) {
+                            const int64_t cols = asz[asz.size() - 1];
+                            const int64_t rows = result.numel() / cols;
+                            if (rows > 0 && cols > 0) {
+                                DeviceGuard guard(index);
+                                check_launch(tp_musa_binary_col_broadcast(
+                                                 result.data_ptr(), a.data_ptr(), b.data_ptr(),
+                                                 *code, op, rows, cols, stream(index)),
+                                             "binary_col_broadcast");
+                            }
+                            return result;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     const Tensor& anchor = a_m ? a : b;
     const int index = index_of(anchor.device());

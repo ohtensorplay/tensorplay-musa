@@ -65,6 +65,230 @@ __device__ __forceinline__ uint8_t binary_value<uint8_t>(int op, uint8_t a, uint
 }
 
 
+template <typename T, int VEC>
+__device__ __forceinline__ Pack<T, VEC> binary_pack(int op, const Pack<T, VEC>& pa,
+                                                    const Pack<T, VEC>& pb) {
+    Pack<T, VEC> po;
+    switch (op) {
+        case BIN_ADD:
+#pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                if constexpr (std::is_integral_v<T> || std::is_same_v<T, double>) {
+                    po.v[k] = static_cast<T>(pa.v[k] + pb.v[k]);
+                } else {
+                    po.v[k] = Scalar<T>::from(Scalar<T>::to_float(pa.v[k]) +
+                                              Scalar<T>::to_float(pb.v[k]));
+                }
+            }
+            return po;
+        case BIN_SUB:
+#pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                if constexpr (std::is_integral_v<T> || std::is_same_v<T, double>) {
+                    po.v[k] = static_cast<T>(pa.v[k] - pb.v[k]);
+                } else {
+                    po.v[k] = Scalar<T>::from(Scalar<T>::to_float(pa.v[k]) -
+                                              Scalar<T>::to_float(pb.v[k]));
+                }
+            }
+            return po;
+        case BIN_MUL:
+#pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                if constexpr (std::is_integral_v<T> || std::is_same_v<T, double>) {
+                    po.v[k] = static_cast<T>(pa.v[k] * pb.v[k]);
+                } else {
+                    po.v[k] = Scalar<T>::from(Scalar<T>::to_float(pa.v[k]) *
+                                              Scalar<T>::to_float(pb.v[k]));
+                }
+            }
+            return po;
+        case BIN_DIV:
+#pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                if constexpr (std::is_same_v<T, double>) {
+                    po.v[k] = pa.v[k] / pb.v[k];
+                } else if constexpr (std::is_integral_v<T>) {
+                    po.v[k] = binary_value<T>(BIN_DIV, pa.v[k], pb.v[k]);
+                } else {
+                    po.v[k] = Scalar<T>::from(Scalar<T>::to_float(pa.v[k]) /
+                                              Scalar<T>::to_float(pb.v[k]));
+                }
+            }
+            return po;
+        default:
+#pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                po.v[k] = binary_value<T>(op, pa.v[k], pb.v[k]);
+            }
+            return po;
+    }
+}
+
+// Zero-spill standalone functor kernels for hot contiguous binary ops (add/sub/mul/div):
+// eliminates the runtime switch(op) inside the vectorized kernel so mcc fully unrolls
+// Pack<T, VEC> with minimal register pressure.
+struct BinAddOp {
+    template <typename T>
+    __device__ __forceinline__ T operator()(T a, T b) const {
+        if constexpr (std::is_integral_v<T> || std::is_same_v<T, double>) return static_cast<T>(a + b);
+        else return Scalar<T>::from(Scalar<T>::to_float(a) + Scalar<T>::to_float(b));
+    }
+};
+struct BinSubOp {
+    template <typename T>
+    __device__ __forceinline__ T operator()(T a, T b) const {
+        if constexpr (std::is_integral_v<T> || std::is_same_v<T, double>) return static_cast<T>(a - b);
+        else return Scalar<T>::from(Scalar<T>::to_float(a) - Scalar<T>::to_float(b));
+    }
+};
+struct BinMulOp {
+    template <typename T>
+    __device__ __forceinline__ T operator()(T a, T b) const {
+        if constexpr (std::is_integral_v<T> || std::is_same_v<T, double>) return static_cast<T>(a * b);
+        else return Scalar<T>::from(Scalar<T>::to_float(a) * Scalar<T>::to_float(b));
+    }
+};
+struct BinDivOp {
+    template <typename T>
+    __device__ __forceinline__ T operator()(T a, T b) const {
+        if constexpr (std::is_same_v<T, double>) return a / b;
+        else if constexpr (std::is_integral_v<T>) return binary_value<T>(BIN_DIV, a, b);
+        else return Scalar<T>::from(Scalar<T>::to_float(a) / Scalar<T>::to_float(b));
+    }
+};
+
+template <typename T, typename Op>
+__global__ void binary_contig_fast_kernel(void* dst, const void* a, const void* b, int64_t n,
+                                          Op fn) {
+    const int64_t step = global_stride_1d();
+    const int64_t tid = global_idx_1d();
+    const T* lhs = static_cast<const T*>(a);
+    const T* rhs = static_cast<const T*>(b);
+    T* out = static_cast<T*>(dst);
+    constexpr int VEC = VecWidth128<T>::value;
+    if constexpr (VEC > 1) {
+        if (is_aligned_16(out) && is_aligned_16(lhs) && is_aligned_16(rhs)) {
+            const int64_t nv = n / VEC;
+            const auto* lp = reinterpret_cast<const Pack<T, VEC>*>(lhs);
+            const auto* rp = reinterpret_cast<const Pack<T, VEC>*>(rhs);
+            auto* op_ptr = reinterpret_cast<Pack<T, VEC>*>(out);
+            for (int64_t v = tid; v < nv; v += step) {
+                const Pack<T, VEC> pa = lp[v];
+                const Pack<T, VEC> pb = rp[v];
+                Pack<T, VEC> po;
+#pragma unroll
+                for (int k = 0; k < VEC; ++k) po.v[k] = fn(pa.v[k], pb.v[k]);
+                op_ptr[v] = po;
+            }
+            for (int64_t i = nv * VEC + tid; i < n; i += step) out[i] = fn(lhs[i], rhs[i]);
+            return;
+        }
+    }
+    for (int64_t i = tid; i < n; i += step) out[i] = fn(lhs[i], rhs[i]);
+}
+
+template <typename T>
+__global__ void binary_col_broadcast_kernel(void* dst, const void* a, const void* b, int op,
+                                            int64_t rows, int64_t cols) {
+    const T* lhs = static_cast<const T*>(a);
+    const T* rhs = static_cast<const T*>(b);
+    T* out = static_cast<T*>(dst);
+    constexpr int VEC = VecWidth128<T>::value;
+    const bool vec_ok = (VEC > 1) && ((cols % VEC) == 0) && is_aligned_16(out) &&
+                        is_aligned_16(lhs);
+    const int64_t c0 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t cstep = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    if constexpr (VEC > 1) {
+        if (vec_ok) {
+            const int64_t cvec = cols / VEC;
+            for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
+                const T bv = rhs[r];
+                Pack<T, VEC> pb;
+#pragma unroll
+                for (int k = 0; k < VEC; ++k) pb.v[k] = bv;
+                const auto* lp = reinterpret_cast<const Pack<T, VEC>*>(lhs + r * cols);
+                auto* op_ptr = reinterpret_cast<Pack<T, VEC>*>(out + r * cols);
+                for (int64_t v = c0; v < cvec; v += cstep) {
+                    op_ptr[v] = binary_pack<T, VEC>(op, lp[v], pb);
+                }
+            }
+            return;
+        }
+    }
+    for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
+        const T bv = rhs[r];
+        const T* lr = lhs + r * cols;
+        T* orow = out + r * cols;
+        for (int64_t c = c0; c < cols; c += cstep) orow[c] = binary_value<T>(op, lr[c], bv);
+    }
+}
+
+template <typename T>
+__global__ void binary_contig_kernel(void* dst, const void* a, const void* b, int op, int64_t n) {
+    const int64_t step = global_stride_1d();
+    const int64_t tid = global_idx_1d();
+    const T* lhs = static_cast<const T*>(a);
+    const T* rhs = static_cast<const T*>(b);
+    T* out = static_cast<T*>(dst);
+    constexpr int VEC = VecWidth128<T>::value;
+    if constexpr (VEC > 1) {
+        if (is_aligned_16(out) && is_aligned_16(lhs) && is_aligned_16(rhs)) {
+            const int64_t nv = n / VEC;
+            const auto* lp = reinterpret_cast<const Pack<T, VEC>*>(lhs);
+            const auto* rp = reinterpret_cast<const Pack<T, VEC>*>(rhs);
+            auto* op_ptr = reinterpret_cast<Pack<T, VEC>*>(out);
+            for (int64_t v = tid; v < nv; v += step) {
+                op_ptr[v] = binary_pack<T, VEC>(op, lp[v], rp[v]);
+            }
+            const int64_t tail_start = nv * VEC;
+            for (int64_t i = tail_start + tid; i < n; i += step) {
+                out[i] = binary_value<T>(op, lhs[i], rhs[i]);
+            }
+            return;
+        }
+    }
+    for (int64_t i = tid; i < n; i += step) {
+        out[i] = binary_value<T>(op, lhs[i], rhs[i]);
+    }
+}
+
+template <typename T>
+__global__ void binary_row_broadcast_kernel(void* dst, const void* a, const void* b, int op,
+                                            int64_t rows, int64_t cols) {
+    const T* lhs = static_cast<const T*>(a);
+    const T* rhs = static_cast<const T*>(b);
+    T* out = static_cast<T*>(dst);
+    constexpr int VEC = VecWidth128<T>::value;
+    const bool vec_ok = (VEC > 1) && ((cols % VEC) == 0) && is_aligned_16(out) &&
+                        is_aligned_16(lhs) && is_aligned_16(rhs);
+    if constexpr (VEC > 1) {
+        if (vec_ok) {
+            const int64_t cvec = cols / VEC;
+            const int64_t cv = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            const int64_t cstep = static_cast<int64_t>(gridDim.x) * blockDim.x;
+            const auto* rp = reinterpret_cast<const Pack<T, VEC>*>(rhs);
+            for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
+                const auto* lp = reinterpret_cast<const Pack<T, VEC>*>(lhs + r * cols);
+                auto* op_ptr = reinterpret_cast<Pack<T, VEC>*>(out + r * cols);
+                for (int64_t v = cv; v < cvec; v += cstep) {
+                    op_ptr[v] = binary_pack<T, VEC>(op, lp[v], rp[v]);
+                }
+            }
+            return;
+        }
+    }
+    const int64_t c0 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t cstep = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
+        const T* lr = lhs + r * cols;
+        T* orow = out + r * cols;
+        for (int64_t c = c0; c < cols; c += cstep) {
+            orow[c] = binary_value<T>(op, lr[c], rhs[c]);
+        }
+    }
+}
+
 template <typename T>
 __global__ void binary_kernel(Geo g, void* dst, const void* a, const void* b, int op) {
     const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
@@ -137,6 +361,41 @@ __global__ void where_kernel(void* dst, const void* condition, const void* a, co
 __device__ __forceinline__ int64_t pick_index(const void* index, int idx_dtype, int64_t at) {
     return idx_dtype == I64 ? static_cast<const int64_t*>(index)[at]
                             : static_cast<const int32_t*>(index)[at];
+}
+
+template <typename T>
+__global__ void index_select_dim0_kernel(void* __restrict__ dst, const void* __restrict__ src,
+                                         const void* __restrict__ index, int idx_dtype,
+                                         int64_t num_idx, int64_t inner, int64_t wrap) {
+    const T* __restrict__ in = static_cast<const T*>(src);
+    T* __restrict__ out = static_cast<T*>(dst);
+    constexpr int VEC = VecWidth128<T>::value;
+    const bool vec_ok = (VEC > 1) && ((inner % VEC) == 0) && is_aligned_16(out) &&
+                        is_aligned_16(in);
+    for (int64_t r = blockIdx.y; r < num_idx; r += gridDim.y) {
+        int64_t coord = pick_index(index, idx_dtype, r);
+        if (wrap > 0 && coord < 0) coord += wrap;
+        const T* __restrict__ srow = in + coord * inner;
+        T* __restrict__ drow = out + r * inner;
+        if constexpr (VEC > 1) {
+            if (vec_ok) {
+                const int64_t ivec = inner / VEC;
+                const auto* __restrict__ sp = reinterpret_cast<const Pack<T, VEC>*>(srow);
+                auto* __restrict__ dp = reinterpret_cast<Pack<T, VEC>*>(drow);
+                const int64_t cstep = static_cast<int64_t>(gridDim.x) * blockDim.x;
+                for (int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+                     c < ivec; c += cstep) {
+                    dp[c] = sp[c];
+                }
+                continue;
+            }
+        }
+        const int64_t cstep = static_cast<int64_t>(gridDim.x) * blockDim.x;
+        for (int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; c < inner;
+             c += cstep) {
+            drow[c] = srow[c];
+        }
+    }
 }
 
 template <typename T>
@@ -256,12 +515,30 @@ __global__ void compare_scalar_kernel(void* dst, const void* src, int op, double
 template <typename T>
 __global__ void binary_scalar_kernel(void* dst, const void* a, int op, double sval, int64_t ival,
                                      int64_t n) {
-    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    const int64_t step = global_stride_1d();
+    const int64_t tid = global_idx_1d();
     const T* lhs = static_cast<const T*>(a);
     T* out = static_cast<T*>(dst);
     const T rhs = compare_constant<T>(sval, ival);
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
-         i += step) {
+    constexpr int VEC = VecWidth128<T>::value;
+    if constexpr (VEC > 1) {
+        if (is_aligned_16(out) && is_aligned_16(lhs)) {
+            Pack<T, VEC> pb;
+#pragma unroll
+            for (int k = 0; k < VEC; ++k) pb.v[k] = rhs;
+            const int64_t nv = n / VEC;
+            const auto* lp = reinterpret_cast<const Pack<T, VEC>*>(lhs);
+            auto* op_ptr = reinterpret_cast<Pack<T, VEC>*>(out);
+            for (int64_t v = tid; v < nv; v += step) {
+                op_ptr[v] = binary_pack<T, VEC>(op, lp[v], pb);
+            }
+            for (int64_t i = nv * VEC + tid; i < n; i += step) {
+                out[i] = binary_value<T>(op, lhs[i], rhs);
+            }
+            return;
+        }
+    }
+    for (int64_t i = tid; i < n; i += step) {
         out[i] = binary_value<T>(op, lhs[i], rhs);
     }
 }
@@ -353,19 +630,143 @@ __global__ void ternary_kernel(void* dst, const void* self_ptr, const void* a_pt
 
 using namespace tpm;
 
-#define TP_UNARY_CASE(name, type)                                             \
+#define TP_BINARY_CONTIG_CASE(name, type)                                               \
+    case name: {                                                                        \
+        constexpr int VEC = VecWidth128<type>::value;                                   \
+        const int64_t work = (n + VEC - 1) / VEC;                                       \
+        const unsigned int grid = safe_grid_1d(work, block, 65535);                     \
+        switch (op) {                                                                   \
+            case BIN_ADD:                                                               \
+                binary_contig_fast_kernel<type><<<grid, block, 0, s>>>(                 \
+                    dst, a, b, n, BinAddOp{});                                          \
+                break;                                                                  \
+            case BIN_SUB:                                                               \
+                binary_contig_fast_kernel<type><<<grid, block, 0, s>>>(                 \
+                    dst, a, b, n, BinSubOp{});                                          \
+                break;                                                                  \
+            case BIN_MUL:                                                               \
+                binary_contig_fast_kernel<type><<<grid, block, 0, s>>>(                 \
+                    dst, a, b, n, BinMulOp{});                                          \
+                break;                                                                  \
+            case BIN_DIV:                                                               \
+                binary_contig_fast_kernel<type><<<grid, block, 0, s>>>(                 \
+                    dst, a, b, n, BinDivOp{});                                          \
+                break;                                                                  \
+            default:                                                                    \
+                binary_contig_kernel<type><<<grid, block, 0, s>>>(dst, a, b, op, n);    \
+                break;                                                                  \
+        }                                                                               \
+        break;                                                                          \
+    }
+
+extern "C" int tp_musa_binary_contig(void* dst, const void* a, const void* b, int dtype, int op,
+                                     int64_t n, musaStream_t s) {
+    if (n <= 0) return 0;
+    const int block = 256;
+    switch (dtype) {
+        TP_BINARY_CONTIG_CASE(F32, float)
+        TP_BINARY_CONTIG_CASE(F64, double)
+        TP_BINARY_CONTIG_CASE(F16, __half)
+        TP_BINARY_CONTIG_CASE(BF16, __mt_bfloat16)
+        TP_BINARY_CONTIG_CASE(I32, int32_t)
+        TP_BINARY_CONTIG_CASE(I64, int64_t)
+        TP_BINARY_CONTIG_CASE(I16, int16_t)
+        TP_BINARY_CONTIG_CASE(I8, int8_t)
+        TP_BINARY_CONTIG_CASE(U8, uint8_t)
+        default: return 1;
+    }
+    return static_cast<int>(musaGetLastError());
+}
+
+#define TP_BINARY_ROW_BCAST_CASE(name, type)                                            \
+    case name: {                                                                        \
+        constexpr int VEC = VecWidth128<type>::value;                                   \
+        const int64_t cwork = ((cols % VEC) == 0) ? (cols / VEC) : cols;                \
+        const unsigned int gx = safe_grid_1d(cwork, block, 65535);                      \
+        const unsigned int gy = static_cast<unsigned int>(rows < 65535 ? rows : 65535); \
+        dim3 grid(gx, gy, 1);                                                           \
+        binary_row_broadcast_kernel<type><<<grid, block, 0, s>>>(dst, a, b, op, rows,   \
+                                                                 cols);                 \
+        break;                                                                          \
+    }
+
+extern "C" int tp_musa_binary_row_broadcast(void* dst, const void* a, const void* b, int dtype,
+                                            int op, int64_t rows, int64_t cols, musaStream_t s) {
+    if (rows <= 0 || cols <= 0) return 0;
+    const int block = 256;
+    switch (dtype) {
+        TP_BINARY_ROW_BCAST_CASE(F32, float)
+        TP_BINARY_ROW_BCAST_CASE(F64, double)
+        TP_BINARY_ROW_BCAST_CASE(F16, __half)
+        TP_BINARY_ROW_BCAST_CASE(BF16, __mt_bfloat16)
+        TP_BINARY_ROW_BCAST_CASE(I32, int32_t)
+        TP_BINARY_ROW_BCAST_CASE(I64, int64_t)
+        TP_BINARY_ROW_BCAST_CASE(I16, int16_t)
+        TP_BINARY_ROW_BCAST_CASE(I8, int8_t)
+        TP_BINARY_ROW_BCAST_CASE(U8, uint8_t)
+        default: return 1;
+    }
+    return static_cast<int>(musaGetLastError());
+}
+
+#define TP_BINARY_COL_BCAST_CASE(name, type)                                            \
+    case name: {                                                                        \
+        constexpr int VEC = VecWidth128<type>::value;                                   \
+        const int64_t cwork = ((cols % VEC) == 0) ? (cols / VEC) : cols;                \
+        const unsigned int gx = safe_grid_1d(cwork, block, 65535);                      \
+        const unsigned int gy = static_cast<unsigned int>(rows < 65535 ? rows : 65535); \
+        dim3 grid(gx, gy, 1);                                                           \
+        binary_col_broadcast_kernel<type><<<grid, block, 0, s>>>(dst, a, b, op, rows,   \
+                                                                 cols);                 \
+        break;                                                                          \
+    }
+
+extern "C" int tp_musa_binary_col_broadcast(void* dst, const void* a, const void* b, int dtype,
+                                            int op, int64_t rows, int64_t cols, musaStream_t s) {
+    if (rows <= 0 || cols <= 0) return 0;
+    const int block = 256;
+    switch (dtype) {
+        TP_BINARY_COL_BCAST_CASE(F32, float)
+        TP_BINARY_COL_BCAST_CASE(F64, double)
+        TP_BINARY_COL_BCAST_CASE(F16, __half)
+        TP_BINARY_COL_BCAST_CASE(BF16, __mt_bfloat16)
+        TP_BINARY_COL_BCAST_CASE(I32, int32_t)
+        TP_BINARY_COL_BCAST_CASE(I64, int64_t)
+        TP_BINARY_COL_BCAST_CASE(I16, int16_t)
+        TP_BINARY_COL_BCAST_CASE(I8, int8_t)
+        TP_BINARY_COL_BCAST_CASE(U8, uint8_t)
+        default: return 1;
+    }
+    return static_cast<int>(musaGetLastError());
+}
+
+#define TP_BINARY_CASE(name, type)                                            \
     case name:                                                                \
-        unary_kernel<type><<<grid, block, 0, s>>>(dst, src, op, n, p0, p1);   \
+        binary_kernel<type><<<grid, block, 0, s>>>(g, dst, a, b, op);         \
         break;
 
 
 extern "C" int tp_musa_binary(void* dst, const void* a, const void* b, int dtype, int op,
                               Geo g, musaStream_t s) {
     if (g.n == 0) return 0;
+    // Detect contiguous same-shape operands even when called via general Geo path.
+    bool all_contig = true;
+    int64_t expected = 1;
+    for (int d = g.nd - 1; d >= 0; --d) {
+        if (g.sizes[d] > 1) {
+            if (g.a_stride[d] != expected || g.b_stride[d] != expected ||
+                g.c_stride[d] != expected) {
+                all_contig = false;
+                break;
+            }
+            expected *= g.sizes[d];
+        }
+    }
+    if (all_contig) {
+        return tp_musa_binary_contig(dst, a, b, dtype, op, g.n, s);
+    }
     const int block = 256;
-    const int grid = static_cast<int>((g.n + block - 1) / block < 4096
-                                          ? (g.n + block - 1) / block
-                                          : 4096);
+    const unsigned int grid = safe_grid_1d(g.n, block, 65535);
     switch (dtype) {
         TP_BINARY_CASE(F32, float)
         TP_BINARY_CASE(F64, double)
@@ -409,6 +810,19 @@ extern "C" int tp_musa_compare(void* dst, const void* a, const void* b, int dtyp
     return static_cast<int>(musaGetLastError());
 }
 
+#define TP_INDEX_SELECT_DIM0_CASE(name, type)                                           \
+    case name: {                                                                        \
+        constexpr int VEC = VecWidth128<type>::value;                                   \
+        const int64_t cwork = ((inner % VEC) == 0) ? (inner / VEC) : inner;             \
+        const unsigned int gx = safe_grid_1d(cwork, block, 65535);                      \
+        const unsigned int gy =                                                         \
+            static_cast<unsigned int>(num_idx < 65535 ? num_idx : 65535);               \
+        dim3 grid2d(gx, gy, 1);                                                         \
+        index_select_dim0_kernel<type><<<grid2d, block, 0, s>>>(                        \
+            dst, src, index, idx_dtype, num_idx, inner, wrap);                          \
+        break;                                                                          \
+    }
+
 #define TP_INDEX_SELECT_CASE(name, type)                                      \
     case name:                                                                \
         index_select_kernel<type><<<grid, block, 0, s>>>(                     \
@@ -419,12 +833,39 @@ extern "C" int tp_musa_index_select(void* dst, const void* src, const void* inde
                                     int idx_dtype, int dim, int64_t wrap, Geo g, musaStream_t s) {
     if (g.n == 0) return 0;
     const int block = 256;
-    const int grid = static_cast<int>((g.n + block - 1) / block < 4096
-                                          ? (g.n + block - 1) / block
-                                          : 4096);
+    if ((idx_dtype == I64 || idx_dtype == I32) && dim == 0 && g.nd >= 1) {
+        int64_t inner = 1;
+        bool inner_contig = true;
+        for (int d = g.nd - 1; d >= 1; --d) {
+            if (g.sizes[d] > 1 && (g.a_stride[d] != inner || g.c_stride[d] != inner)) {
+                inner_contig = false;
+                break;
+            }
+            inner *= g.sizes[d];
+        }
+        if (inner_contig && g.a_stride[0] == inner && g.c_stride[0] == inner && inner > 0) {
+            const int64_t num_idx = g.sizes[0];
+            switch (dtype) {
+                TP_INDEX_SELECT_DIM0_CASE(F32, float)
+                TP_INDEX_SELECT_DIM0_CASE(F64, double)
+                TP_INDEX_SELECT_DIM0_CASE(F16, __half)
+                TP_INDEX_SELECT_DIM0_CASE(BF16, __mt_bfloat16)
+                TP_INDEX_SELECT_DIM0_CASE(I64, int64_t)
+                TP_INDEX_SELECT_DIM0_CASE(I32, int32_t)
+                TP_INDEX_SELECT_DIM0_CASE(I16, int16_t)
+                TP_INDEX_SELECT_DIM0_CASE(I8, int8_t)
+                TP_INDEX_SELECT_DIM0_CASE(U8, uint8_t)
+                TP_INDEX_SELECT_DIM0_CASE(BOOL, bool)
+                default: return 1;
+            }
+            return static_cast<int>(musaGetLastError());
+        }
+    }
+    const unsigned int grid = safe_grid_1d(g.n, block, 65535);
     if (idx_dtype == I64 || idx_dtype == I32) {
         switch (dtype) {
             TP_INDEX_SELECT_CASE(F32, float)
+            TP_INDEX_SELECT_CASE(F64, double)
             TP_INDEX_SELECT_CASE(F16, __half)
             TP_INDEX_SELECT_CASE(BF16, __mt_bfloat16)
             TP_INDEX_SELECT_CASE(I64, int64_t)
@@ -717,9 +1158,9 @@ extern "C" int tp_musa_compare_scalar(void* dst, const void* src, int dtype, int
     return static_cast<int>(musaGetLastError());
 }
 
-#define TP_AFFINE_CASE(name, type)                                            \
-    case name:                                                                \
-        affine_kernel<type><<<grid, block, 0, s>>>(dst, src, alpha, beta, n); \
+#define TP_BINS_CASE(name, type)                                                      \
+    case name:                                                                        \
+        binary_scalar_kernel<type><<<grid, block, 0, s>>>(dst, a, op, sval, ival, n); \
         break;
 
 
@@ -791,9 +1232,9 @@ extern "C" int tp_musa_bitwise_scalar(void* dst, const void* a, int dtype, int o
     return static_cast<int>(musaGetLastError());
 }
 
-#define TP_BITNOT_CASE(name, type)                                       \
-    case name:                                                           \
-        bitwise_not_kernel<type><<<grid, block, 0, s>>>(dst, src, n);    \
+#define TP_TERN_CASE(name, type)                                                       \
+    case name:                                                                         \
+        ternary_kernel<type><<<grid, block, 0, s>>>(dst, self_ptr, a, b, op, val, g);  \
         break;
 
 
@@ -814,9 +1255,5 @@ extern "C" int tp_musa_ternary(void* dst, const void* self_ptr, const void* a, c
     return static_cast<int>(musaGetLastError());
 }
 
-#define TP_SPEC_CASE(name, type)                                                         \
-    case name:                                                                           \
-        is_special_kernel<type><<<grid, block, 0, s>>>(static_cast<uint8_t*>(dst), src,  \
-                                                       kind, n);                         \
-        break;
+
 

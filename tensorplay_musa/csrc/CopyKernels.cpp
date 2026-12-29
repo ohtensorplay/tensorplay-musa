@@ -1,6 +1,7 @@
 // Allocation, copies, casts and fills: the kernels every other kernel of the
 // backend (and the host fallback) is built on.
 
+#include <cmath>
 #include <cstring>
 #include <optional>
 #include <utility>
@@ -205,7 +206,99 @@ Tensor& fill_kernel(Tensor& self, const Scalar& value) {
     return self;
 }
 
-Tensor& zero_kernel(Tensor& self) { return fill_kernel(self, Scalar(int64_t(0))); }
+Tensor& zero_kernel(Tensor& self) {
+    if (self.numel() == 0) return self;
+    if (self.is_contiguous()) {
+        const int index = index_of(self.device());
+        const size_t nbytes = static_cast<size_t>(self.numel()) * elementSize(self.dtype());
+        DeviceGuard guard(index);
+        TP_MUSA_CHECK(musaMemsetAsync(self.data_ptr(), 0, nbytes, stream(index)));
+        return self;
+    }
+    return fill_kernel(self, Scalar(int64_t(0)));
+}
+
+Tensor zeros_kernel(const std::vector<int64_t>& size, std::optional<DType> dtype,
+                    std::optional<Device> device, bool pin_memory) {
+    Tensor out = empty_kernel(size, dtype, device, pin_memory);
+    zero_kernel(out);
+    return out;
+}
+
+Tensor ones_kernel(const std::vector<int64_t>& size, std::optional<DType> dtype,
+                   std::optional<Device> device, bool pin_memory) {
+    Tensor out = empty_kernel(size, dtype, device, pin_memory);
+    fill_kernel(out, Scalar(int64_t(1)));
+    return out;
+}
+
+int64_t compute_arange_length(const Scalar& start, const Scalar& end, const Scalar& step) {
+    const double s_d = start.toDouble();
+    const double e_d = end.toDouble();
+    const double st_d = step.toDouble();
+    TP_CHECK(st_d != 0.0, "arange: step must be nonzero");
+    if (start.isIntegral() && end.isIntegral() && step.isIntegral()) {
+        const int64_t s = start.to<int64_t>();
+        const int64_t e = end.to<int64_t>();
+        const int64_t st = step.to<int64_t>();
+        if ((st > 0 && s >= e) || (st < 0 && s <= e)) return 0;
+        const int64_t len = static_cast<int64_t>(std::ceil((e_d - s_d) / st_d));
+        return len > 0 ? len : 0;
+    }
+    if ((st_d > 0.0 && s_d >= e_d) || (st_d < 0.0 && s_d <= e_d)) return 0;
+    const int64_t len = static_cast<int64_t>(std::ceil((e_d - s_d) / st_d));
+    return len > 0 ? len : 0;
+}
+
+Tensor arange_native(const Scalar& start, const Scalar& end, const Scalar& step, DType dtype,
+                     std::optional<Device> device) {
+    const int64_t len = compute_arange_length(start, end, step);
+    if (dtype == DType::Undefined) {
+        dtype = (start.isFloatingPoint() || end.isFloatingPoint() || step.isFloatingPoint())
+                    ? DType::Float32
+                    : DType::Int64;
+    }
+    const int index = device ? index_of(*device) : current_device();
+    const auto code = dtype_code(dtype);
+    TP_CHECK(code.has_value() && dtype != DType::Bool,
+             "MUSA arange: unsupported dtype ", toString(dtype));
+    Tensor out = empty_on({len}, dtype, index);
+    if (len > 0) {
+        const double sf = start.toDouble();
+        const double stf = step.toDouble();
+        const int64_t si = start.isIntegral() ? start.to<int64_t>() : static_cast<int64_t>(sf);
+        const int64_t sti = step.isIntegral() ? step.to<int64_t>() : static_cast<int64_t>(stf);
+        DeviceGuard guard(index);
+        check_launch(tp_musa_arange(out.data_ptr(), *code, sf, stf, si, sti, len, stream(index)),
+                     "arange");
+    }
+    return out;
+}
+
+Tensor arange_kernel(const Scalar& start, const Scalar& end, const Scalar& step, DType dtype,
+                     std::optional<Device> device) {
+    return arange_native(start, end, step, dtype, device);
+}
+
+Tensor arange_end_kernel(const Scalar& end, DType dtype, std::optional<Device> device) {
+    return arange_native(Scalar(int64_t(0)), end, Scalar(int64_t(1)), dtype, device);
+}
+
+Tensor arange_start_kernel(const Scalar& start, const Scalar& end, std::optional<DType> dtype,
+                           std::optional<int64_t> layout, std::optional<Device> device,
+                           std::optional<bool> pin_memory) {
+    (void)layout;
+    TP_CHECK(!pin_memory.value_or(false), "MUSA tensors cannot be pinned host memory");
+    return arange_native(start, end, Scalar(int64_t(1)), dtype.value_or(DType::Undefined), device);
+}
+
+Tensor arange_start_step_kernel(const Scalar& start, const Scalar& end, const Scalar& step,
+                                std::optional<DType> dtype, std::optional<int64_t> layout,
+                                std::optional<Device> device, std::optional<bool> pin_memory) {
+    (void)layout;
+    TP_CHECK(!pin_memory.value_or(false), "MUSA tensors cannot be pinned host memory");
+    return arange_native(start, end, step, dtype.value_or(DType::Undefined), device);
+}
 
 Tensor clone_kernel(const Tensor& self, std::optional<int64_t> memory_format) {
     const int index = index_of(self.device());
@@ -286,6 +379,13 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSACopyKernels) {
     m.impl("empty", static_cast<sig::empty*>(&empty_kernel));
     m.impl("empty.memory_format",
            static_cast<sig::empty__memory_format*>(&empty_memory_format_kernel));
+    m.impl("zeros", static_cast<sig::zeros*>(&zeros_kernel));
+    m.impl("ones", static_cast<sig::ones*>(&ones_kernel));
+    m.impl("arange", static_cast<sig::arange*>(&arange_kernel));
+    m.impl("arange.end", static_cast<sig::arange__end*>(&arange_end_kernel));
+    m.impl("arange.start", static_cast<sig::arange__start*>(&arange_start_kernel));
+    m.impl("arange.start_step",
+           static_cast<sig::arange__start_step*>(&arange_start_step_kernel));
     m.impl("copy_", static_cast<sig::copy_*>(&copy_kernel));
     m.impl("fill_.Scalar", static_cast<sig::fill___Scalar*>(&fill_kernel));
     m.impl("zero_", static_cast<sig::zero_*>(&zero_kernel));

@@ -384,25 +384,231 @@ __global__ void reduce_finish_int_kernel(const int64_t* partial, int count, void
 // Single-pass Fused LayerNorm Forward + Backward
 // ---------------------------------------------------------------------------
 
+// Zero-spill single-pack LayerNorm Forward: each thread holds exactly ONE
+// 128-bit Pack<T, VEC> (4 registers, zero local-memory spill) for rows where
+// cols/VEC <= BLOCK (e.g. cols=2048 with BLOCK=256, cols=4096 with BLOCK=512).
+// Preloads weight/bias packs once per threadblock and computes exact two-pass
+// mean & variance directly from registers (single DRAM read of x).
+template <typename T, typename P, int BLOCK>
+__global__ void layer_norm_fwd_1pack_kernel(const T* __restrict__ x, const P* __restrict__ w,
+                                            const P* __restrict__ b, T* __restrict__ y,
+                                            float* __restrict__ mean_out,
+                                            float* __restrict__ rstd_out, int64_t rows,
+                                            int64_t cols, float eps) {
+    constexpr int VEC = VecWidth128<T>::value;
+    const int64_t nvec = cols / VEC;
+    const int tid = threadIdx.x;
+    const bool active = (tid < nvec);
+    const bool param_vec = (sizeof(P) == sizeof(T)) && (w == nullptr || is_aligned_16(w)) &&
+                           (b == nullptr || is_aligned_16(b));
+    Pack<P, VEC> pw{}, pb{};
+    if (active) {
+        if (w != nullptr) {
+            if (param_vec) pw = reinterpret_cast<const Pack<P, VEC>*>(w)[tid];
+            else {
+                const int64_t c0 = static_cast<int64_t>(tid) * VEC;
+#pragma unroll
+                for (int k = 0; k < VEC; ++k) pw.v[k] = w[c0 + k];
+            }
+        }
+        if (b != nullptr) {
+            if (param_vec) pb = reinterpret_cast<const Pack<P, VEC>*>(b)[tid];
+            else {
+                const int64_t c0 = static_cast<int64_t>(tid) * VEC;
+#pragma unroll
+                for (int k = 0; k < VEC; ++k) pb.v[k] = b[c0 + k];
+            }
+        }
+    }
+
+    const float inv_cols = 1.0f / static_cast<float>(cols);
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const auto* __restrict__ xp = reinterpret_cast<const Pack<T, VEC>*>(x + row * cols);
+        auto* __restrict__ yp = reinterpret_cast<Pack<T, VEC>*>(y + row * cols);
+        Pack<T, VEC> px{};
+        float sum = 0.0f;
+        if (active) {
+            px = xp[tid];
+#pragma unroll
+            for (int k = 0; k < VEC; ++k) sum += Scalar<T>::to_float(px.v[k]);
+        }
+        const float m = block_sum_f32<BLOCK>(sum) * inv_cols;
+        float sq = 0.0f;
+        if (active) {
+#pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                const float d = Scalar<T>::to_float(px.v[k]) - m;
+                sq += d * d;
+            }
+        }
+        const float inv = rsqrtf(block_sum_f32<BLOCK>(sq) * inv_cols + eps);
+        if (tid == 0) {
+            if (mean_out != nullptr) mean_out[row] = m;
+            if (rstd_out != nullptr) rstd_out[row] = inv;
+        }
+        if (active) {
+            Pack<T, VEC> po;
+#pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                float val = (Scalar<T>::to_float(px.v[k]) - m) * inv;
+                if (w != nullptr) val *= Scalar<P>::to_float(pw.v[k]);
+                if (b != nullptr) val += Scalar<P>::to_float(pb.v[k]);
+                po.v[k] = Scalar<T>::from(val);
+            }
+            yp[tid] = po;
+        }
+    }
+}
+
 template <typename T, typename P>
 __global__ void layer_norm_fwd_kernel(const T* __restrict__ x, const P* __restrict__ w,
                                       const P* __restrict__ b, T* __restrict__ y,
                                       float* __restrict__ mean_out, float* __restrict__ rstd_out,
                                       int64_t rows, int64_t cols, float eps) {
+    constexpr int VEC = VecWidth128<T>::value;
+    constexpr int kMaxPacks = 4; // up to 8192 cols for BF16/FP16, 4096 for FP32
+    const bool vec_ok = (VEC > 1) && ((cols % VEC) == 0) && is_aligned_16(x) && is_aligned_16(y);
+    const bool param_vec_ok = vec_ok && (sizeof(P) == sizeof(T)) &&
+                              (w == nullptr || is_aligned_16(w)) &&
+                              (b == nullptr || is_aligned_16(b));
+
     for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
-        const T* xr = x + row * cols;
-        T* yr = y + row * cols;
+        const T* __restrict__ xr = x + row * cols;
+        T* __restrict__ yr = y + row * cols;
+
+        if constexpr (VEC > 1) {
+            if (vec_ok) {
+                const int64_t nvec = cols / VEC;
+                const auto* __restrict__ xp = reinterpret_cast<const Pack<T, VEC>*>(xr);
+                auto* __restrict__ yp = reinterpret_cast<Pack<T, VEC>*>(yr);
+
+                if (nvec <= kBlock * kMaxPacks) {
+                    // Single DRAM read of x: cache entire row in thread registers,
+                    // then run numerically exact two-pass mean & variance from registers!
+                    float reg[kMaxPacks * VEC];
+                    float sum = 0.0f;
+                    int count = 0;
+#pragma unroll
+                    for (int p = 0; p < kMaxPacks; ++p) {
+                        const int64_t v = static_cast<int64_t>(threadIdx.x) + p * kBlock;
+                        if (v < nvec) {
+                            const Pack<T, VEC> px = xp[v];
+#pragma unroll
+                            for (int k = 0; k < VEC; ++k) {
+                                const float val = Scalar<T>::to_float(px.v[k]);
+                                reg[p * VEC + k] = val;
+                                sum += val;
+                            }
+                            ++count;
+                        }
+                    }
+                    const float m = block_sum_f32<kBlock>(sum) / static_cast<float>(cols);
+                    float sq = 0.0f;
+#pragma unroll
+                    for (int p = 0; p < kMaxPacks; ++p) {
+                        if (p < count) {
+#pragma unroll
+                            for (int k = 0; k < VEC; ++k) {
+                                const float d = reg[p * VEC + k] - m;
+                                reg[p * VEC + k] = d;
+                                sq += d * d;
+                            }
+                        }
+                    }
+                    const float inv =
+                        rsqrtf(block_sum_f32<kBlock>(sq) / static_cast<float>(cols) + eps);
+                    if (threadIdx.x == 0) {
+                        if (mean_out != nullptr) mean_out[row] = m;
+                        if (rstd_out != nullptr) rstd_out[row] = inv;
+                    }
+#pragma unroll
+                    for (int p = 0; p < kMaxPacks; ++p) {
+                        if (p < count) {
+                            const int64_t v = static_cast<int64_t>(threadIdx.x) + p * kBlock;
+                            Pack<T, VEC> po;
+                            if (param_vec_ok) {
+                                const Pack<P, VEC> pw =
+                                    w != nullptr
+                                        ? reinterpret_cast<const Pack<P, VEC>*>(w)[v]
+                                        : Pack<P, VEC>{};
+                                const Pack<P, VEC> pb =
+                                    b != nullptr
+                                        ? reinterpret_cast<const Pack<P, VEC>*>(b)[v]
+                                        : Pack<P, VEC>{};
+#pragma unroll
+                                for (int k = 0; k < VEC; ++k) {
+                                    float val = reg[p * VEC + k] * inv;
+                                    if (w != nullptr) val *= Scalar<P>::to_float(pw.v[k]);
+                                    if (b != nullptr) val += Scalar<P>::to_float(pb.v[k]);
+                                    po.v[k] = Scalar<T>::from(val);
+                                }
+                            } else {
+                                const int64_t c0 = v * VEC;
+#pragma unroll
+                                for (int k = 0; k < VEC; ++k) {
+                                    float val = reg[p * VEC + k] * inv;
+                                    if (w != nullptr) val *= Scalar<P>::to_float(w[c0 + k]);
+                                    if (b != nullptr) val += Scalar<P>::to_float(b[c0 + k]);
+                                    po.v[k] = Scalar<T>::from(val);
+                                }
+                            }
+                            yp[v] = po;
+                        }
+                    }
+                    continue;
+                }
+
+                // Large-cols 128-bit vectorized path.
+                float sum = 0.0f;
+                for (int64_t v = threadIdx.x; v < nvec; v += kBlock) {
+                    const Pack<T, VEC> px = xp[v];
+#pragma unroll
+                    for (int k = 0; k < VEC; ++k) sum += Scalar<T>::to_float(px.v[k]);
+                }
+                const float m = block_sum_f32<kBlock>(sum) / static_cast<float>(cols);
+                float sq = 0.0f;
+                for (int64_t v = threadIdx.x; v < nvec; v += kBlock) {
+                    const Pack<T, VEC> px = xp[v];
+#pragma unroll
+                    for (int k = 0; k < VEC; ++k) {
+                        const float d = Scalar<T>::to_float(px.v[k]) - m;
+                        sq += d * d;
+                    }
+                }
+                const float inv =
+                    rsqrtf(block_sum_f32<kBlock>(sq) / static_cast<float>(cols) + eps);
+                if (threadIdx.x == 0) {
+                    if (mean_out != nullptr) mean_out[row] = m;
+                    if (rstd_out != nullptr) rstd_out[row] = inv;
+                }
+                for (int64_t v = threadIdx.x; v < nvec; v += kBlock) {
+                    const Pack<T, VEC> px = xp[v];
+                    Pack<T, VEC> po;
+                    const int64_t c0 = v * VEC;
+#pragma unroll
+                    for (int k = 0; k < VEC; ++k) {
+                        float val = (Scalar<T>::to_float(px.v[k]) - m) * inv;
+                        if (w != nullptr) val *= Scalar<P>::to_float(w[c0 + k]);
+                        if (b != nullptr) val += Scalar<P>::to_float(b[c0 + k]);
+                        po.v[k] = Scalar<T>::from(val);
+                    }
+                    yp[v] = po;
+                }
+                continue;
+            }
+        }
+
         float sum = 0.0f;
         for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
             sum += Scalar<T>::to_float(Scalar<T>::load(xr + c));
         }
-        const float m = block_reduce<kBlock>(sum, RED_SUM) / static_cast<float>(cols);
+        const float m = block_sum_f32<kBlock>(sum) / static_cast<float>(cols);
         float sq = 0.0f;
         for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
             const float d = Scalar<T>::to_float(Scalar<T>::load(xr + c)) - m;
             sq += d * d;
         }
-        const float inv = rsqrtf(block_reduce<kBlock>(sq, RED_SUM) / static_cast<float>(cols) + eps);
+        const float inv = rsqrtf(block_sum_f32<kBlock>(sq) / static_cast<float>(cols) + eps);
         if (threadIdx.x == 0) {
             if (mean_out != nullptr) mean_out[row] = m;
             if (rstd_out != nullptr) rstd_out[row] = inv;
@@ -423,11 +629,68 @@ __global__ void layer_norm_bwd_kernel(const T* __restrict__ dy, const T* __restr
                                       T* __restrict__ dx, float* __restrict__ dw_f32,
                                       float* __restrict__ db_f32, int64_t rows, int64_t cols,
                                       int need_dx, int need_dw, int need_db) {
+    constexpr int VEC = VecWidth128<T>::value;
+    const bool vec_ok = (VEC > 1) && ((cols % VEC) == 0) && is_aligned_16(dy) &&
+                        is_aligned_16(x) && (!need_dx || is_aligned_16(dx));
+
     for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
-        const T* dyr = dy + row * cols;
-        const T* xr = x + row * cols;
+        const T* __restrict__ dyr = dy + row * cols;
+        const T* __restrict__ xr = x + row * cols;
         const float m = mean[row];
         const float inv = rstd[row];
+        const float inv_cols = 1.0f / static_cast<float>(cols);
+
+        if constexpr (VEC > 1) {
+            if (vec_ok) {
+                const int64_t nvec = cols / VEC;
+                const auto* __restrict__ dyp = reinterpret_cast<const Pack<T, VEC>*>(dyr);
+                const auto* __restrict__ xp = reinterpret_cast<const Pack<T, VEC>*>(xr);
+                auto* __restrict__ dxp =
+                    need_dx ? reinterpret_cast<Pack<T, VEC>*>(dx + row * cols) : nullptr;
+
+                float s_dy = 0.0f;
+                float s_dy_xhat = 0.0f;
+                if (need_dx) {
+                    for (int64_t v = threadIdx.x; v < nvec; v += kBlock) {
+                        const Pack<T, VEC> pdy = dyp[v];
+                        const Pack<T, VEC> px = xp[v];
+                        const int64_t c0 = v * VEC;
+#pragma unroll
+                        for (int k = 0; k < VEC; ++k) {
+                            float g = Scalar<T>::to_float(pdy.v[k]);
+                            if (w != nullptr) g *= Scalar<P>::to_float(w[c0 + k]);
+                            const float xhat = (Scalar<T>::to_float(px.v[k]) - m) * inv;
+                            s_dy += g;
+                            s_dy_xhat += g * xhat;
+                        }
+                    }
+                    const float2 sums = block_sum_f32x2<kBlock>(s_dy, s_dy_xhat);
+                    s_dy = sums.x;
+                    s_dy_xhat = sums.y;
+                }
+                for (int64_t v = threadIdx.x; v < nvec; v += kBlock) {
+                    const Pack<T, VEC> pdy = dyp[v];
+                    const Pack<T, VEC> px = xp[v];
+                    const int64_t c0 = v * VEC;
+                    Pack<T, VEC> pdx;
+#pragma unroll
+                    for (int k = 0; k < VEC; ++k) {
+                        const float g_raw = Scalar<T>::to_float(pdy.v[k]);
+                        const float xhat = (Scalar<T>::to_float(px.v[k]) - m) * inv;
+                        if (need_dx) {
+                            const float g =
+                                w != nullptr ? g_raw * Scalar<P>::to_float(w[c0 + k]) : g_raw;
+                            pdx.v[k] = Scalar<T>::from(
+                                inv * (g - (s_dy + xhat * s_dy_xhat) * inv_cols));
+                        }
+                        if (need_dw && dw_f32 != nullptr) atomicAdd(&dw_f32[c0 + k], g_raw * xhat);
+                        if (need_db && db_f32 != nullptr) atomicAdd(&db_f32[c0 + k], g_raw);
+                    }
+                    if (need_dx) dxp[v] = pdx;
+                }
+                continue;
+            }
+        }
 
         float s_dy = 0.0f;
         float s_dy_xhat = 0.0f;
@@ -439,17 +702,17 @@ __global__ void layer_norm_bwd_kernel(const T* __restrict__ dy, const T* __restr
                 s_dy += g;
                 s_dy_xhat += g * xhat;
             }
-            s_dy = block_reduce<kBlock>(s_dy, RED_SUM);
-            s_dy_xhat = block_reduce<kBlock>(s_dy_xhat, RED_SUM);
+            const float2 sums = block_sum_f32x2<kBlock>(s_dy, s_dy_xhat);
+            s_dy = sums.x;
+            s_dy_xhat = sums.y;
         }
-        const float inv_cols = 1.0f / static_cast<float>(cols);
-        T* dxr = need_dx ? (dx + row * cols) : nullptr;
+        T* __restrict__ dxr = need_dx ? (dx + row * cols) : nullptr;
         for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
             const float g_raw = Scalar<T>::to_float(Scalar<T>::load(dyr + c));
             const float xhat = (Scalar<T>::to_float(Scalar<T>::load(xr + c)) - m) * inv;
             if (need_dx) {
-                const float g = w != nullptr ? g_raw * Scalar<P>::to_float(Scalar<P>::load(w + c))
-                                             : g_raw;
+                const float g =
+                    w != nullptr ? g_raw * Scalar<P>::to_float(Scalar<P>::load(w + c)) : g_raw;
                 const float res = inv * (g - (s_dy + xhat * s_dy_xhat) * inv_cols);
                 Scalar<T>::store(dxr + c, Scalar<T>::from(res));
             }
@@ -717,27 +980,41 @@ extern "C" int tp_musa_layer_norm_fwd(const void* x, const void* w, const void* 
                                       float* mean, float* rstd, int dtype, int param_dtype,
                                       int64_t rows, int64_t cols, float eps, musaStream_t s) {
     if (rows <= 0 || cols <= 0) return 0;
-    const int grid = static_cast<int>(rows < 4096 ? rows : 4096);
+    const unsigned int grid = static_cast<unsigned int>(rows < 65535 ? rows : 65535);
+    const bool aligned = is_aligned_16(x) && is_aligned_16(y);
     auto dispatch_p = [&](auto tag) -> int {
         using T = decltype(tag);
+        constexpr int VEC = VecWidth128<T>::value;
+        auto launch = [&](auto ptag) -> int {
+            using P = decltype(ptag);
+            if constexpr (VEC > 1) {
+                if (aligned && (cols % VEC) == 0) {
+                    const int64_t nvec = cols / VEC;
+                    if (nvec <= 256) {
+                        layer_norm_fwd_1pack_kernel<T, P, 256><<<grid, 256, 0, s>>>(
+                            static_cast<const T*>(x), static_cast<const P*>(w),
+                            static_cast<const P*>(b), static_cast<T*>(y), mean, rstd, rows, cols,
+                            eps);
+                        return 0;
+                    }
+                    if (nvec <= 512) {
+                        layer_norm_fwd_1pack_kernel<T, P, 512><<<grid, 512, 0, s>>>(
+                            static_cast<const T*>(x), static_cast<const P*>(w),
+                            static_cast<const P*>(b), static_cast<T*>(y), mean, rstd, rows, cols,
+                            eps);
+                        return 0;
+                    }
+                }
+            }
+            layer_norm_fwd_kernel<T, P><<<grid, kBlock, 0, s>>>(
+                static_cast<const T*>(x), static_cast<const P*>(w), static_cast<const P*>(b),
+                static_cast<T*>(y), mean, rstd, rows, cols, eps);
+            return 0;
+        };
         switch (param_dtype) {
-            case F32:
-                layer_norm_fwd_kernel<T, float><<<grid, kBlock, 0, s>>>(
-                    static_cast<const T*>(x), static_cast<const float*>(w),
-                    static_cast<const float*>(b), static_cast<T*>(y), mean, rstd, rows, cols, eps);
-                return 0;
-            case F16:
-                layer_norm_fwd_kernel<T, __half><<<grid, kBlock, 0, s>>>(
-                    static_cast<const T*>(x), static_cast<const __half*>(w),
-                    static_cast<const __half*>(b), static_cast<T*>(y), mean, rstd, rows, cols,
-                    eps);
-                return 0;
-            case BF16:
-                layer_norm_fwd_kernel<T, __mt_bfloat16><<<grid, kBlock, 0, s>>>(
-                    static_cast<const T*>(x), static_cast<const __mt_bfloat16*>(w),
-                    static_cast<const __mt_bfloat16*>(b), static_cast<T*>(y), mean, rstd, rows,
-                    cols, eps);
-                return 0;
+            case F32: return launch(float{});
+            case F16: return launch(__half{});
+            case BF16: return launch(__mt_bfloat16{});
             default: return 1;
         }
     };
@@ -757,7 +1034,7 @@ extern "C" int tp_musa_layer_norm_bwd(const void* dy, const void* x, const float
                                       int64_t cols, int need_dx, int need_dw, int need_db,
                                       musaStream_t s) {
     if (rows <= 0 || cols <= 0) return 0;
-    const int grid = static_cast<int>(rows < 4096 ? rows : 4096);
+    const unsigned int grid = static_cast<unsigned int>(rows < 65535 ? rows : 65535);
     auto dispatch_p = [&](auto tag) -> int {
         using T = decltype(tag);
         switch (param_dtype) {

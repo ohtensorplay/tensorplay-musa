@@ -20,6 +20,7 @@ constexpr size_t kLtWorkspaceBytes = 32ULL * 1024ULL * 1024ULL; // 32 MiB
 
 struct Handles {
     std::array<mublasHandle_t, kMaxDevices> blas{};
+    std::array<musaStream_t, kMaxDevices> blas_stream{};
     std::array<mublasLtHandle_t, kMaxDevices> lt{};
 };
 
@@ -244,8 +245,13 @@ mublasHandle_t blas_handle(int index) {
     if (h == nullptr) {
         DeviceGuard guard(index);
         if (mublasCreate(&h) != MUBLAS_STATUS_SUCCESS) return nullptr;
+        local->blas_stream[index] = nullptr;
     }
-    if (mublasSetStream(h, stream(index)) != MUBLAS_STATUS_SUCCESS) return nullptr;
+    const musaStream_t s = stream(index);
+    if (local->blas_stream[index] != s) {
+        if (mublasSetStream(h, s) != MUBLAS_STATUS_SUCCESS) return nullptr;
+        local->blas_stream[index] = s;
+    }
     return h;
 }
 
@@ -254,9 +260,12 @@ void blas_unbind_stream(int index, musaStream_t s) {
     Handles* local = thread_handles();
     mublasHandle_t h = local->blas[index];
     if (h != nullptr) {
-        musaStream_t cur = nullptr;
-        if (mublasGetStream(h, &cur) == MUBLAS_STATUS_SUCCESS && cur == s) {
-            mublasSetStream(h, default_stream(index));
+        musaStream_t cur = local->blas_stream[index];
+        if (cur == s || (cur == nullptr && mublasGetStream(h, &cur) == MUBLAS_STATUS_SUCCESS &&
+                         cur == s)) {
+            const musaStream_t def = default_stream(index);
+            mublasSetStream(h, def);
+            local->blas_stream[index] = def;
         }
     }
 }

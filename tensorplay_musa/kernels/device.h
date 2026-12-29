@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 #include <musa_runtime.h>
 #include <musa_fp16.h>
@@ -345,6 +346,52 @@ struct Scalar<bool> {
     __device__ __forceinline__ static float to_float(bool v) { return v ? 1.0f : 0.0f; }
     __device__ __forceinline__ static const char* name() { return "bool"; }
 };
+
+// 128-bit aligned vector pack for coalesced LDG.128 / STG.128 memory traffic.
+template <typename T, int N>
+struct alignas(sizeof(T) * N) Pack {
+    T v[N];
+};
+
+template <typename T>
+struct VecWidth128 {
+    static constexpr int value = (16 / sizeof(T)) > 0 ? (16 / sizeof(T)) : 1;
+};
+
+__host__ __device__ __forceinline__ bool is_aligned_16(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+}
+
+template <int BLOCK>
+__device__ __forceinline__ float block_sum_f32(float v) {
+    __shared__ float sdata[BLOCK];
+    const int tid = threadIdx.x;
+    sdata[tid] = v;
+    __syncthreads();
+    for (int stride = BLOCK >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) sdata[tid] += sdata[tid + stride];
+        __syncthreads();
+    }
+    return sdata[0];
+}
+
+template <int BLOCK>
+__device__ __forceinline__ float2 block_sum_f32x2(float a, float b) {
+    __shared__ float sa[BLOCK];
+    __shared__ float sb[BLOCK];
+    const int tid = threadIdx.x;
+    sa[tid] = a;
+    sb[tid] = b;
+    __syncthreads();
+    for (int stride = BLOCK >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sa[tid] += sa[tid + stride];
+            sb[tid] += sb[tid + stride];
+        }
+        __syncthreads();
+    }
+    return make_float2(sa[0], sb[0]);
+}
 
 // Fast IEEE-accurate inverse error function on device (Mike Giles polynomial + 1 Halley/Newton step).
 __device__ __forceinline__ float erfinv_f32(float x) {

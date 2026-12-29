@@ -145,9 +145,14 @@ Geo make_broadcast_geo(const Tensor& values, const Tensor& mask,
 // Check the status a kernel launcher returned.
 void check_launch(int status, const char* name);
 
+// Release any thread-local cached SDPA (out, lse) entries (called on empty_cache).
+void clear_sdpa_lse_cache();
+
 extern "C" {
 // Copy / Fill / Cast (kernels/copy.mu)
 int tp_musa_fill(void* dst, int dtype, double f, int64_t i, int64_t n, musaStream_t s);
+int tp_musa_arange(void* dst, int dtype, double start_f, double step_f, int64_t start_i,
+                   int64_t step_i, int64_t n, musaStream_t s);
 int tp_musa_copy_strided(void* dst, const void* src, int dtype, Geo g, musaStream_t s);
 int tp_musa_copy_bytes(void* dst, const void* src, int elem_size, Geo g, musaStream_t s);
 int tp_musa_cast(void* dst, int dst_dtype, const void* src, int src_dtype, Geo g,
@@ -158,6 +163,12 @@ int tp_musa_unary(void* dst, const void* src, int dtype, int op, int64_t n, floa
                   musaStream_t s);
 int tp_musa_binary(void* dst, const void* a, const void* b, int dtype, int op, Geo g,
                    musaStream_t s);
+int tp_musa_binary_contig(void* dst, const void* a, const void* b, int dtype, int op, int64_t n,
+                          musaStream_t s);
+int tp_musa_binary_row_broadcast(void* dst, const void* a, const void* b, int dtype, int op,
+                                 int64_t rows, int64_t cols, musaStream_t s);
+int tp_musa_binary_col_broadcast(void* dst, const void* a, const void* b, int dtype, int op,
+                                 int64_t rows, int64_t cols, musaStream_t s);
 int tp_musa_binary_scalar(void* dst, const void* a, int dtype, int op, double sval, int64_t ival,
                           int64_t n, musaStream_t s);
 int tp_musa_bitwise(void* dst, const void* a, const void* b, int dtype, int op, Geo g,
@@ -261,10 +272,21 @@ int tp_musa_rms_norm_bwd(const void* dy, const void* x, const void* w, const flo
 int tp_musa_rope(const void* input, const void* cos_t, const void* sin_t, void* output,
                  int dtype, int table_dtype, int64_t pairs, int64_t tokens, int64_t half_dim,
                  int64_t table_rows, int64_t position_offset, musaStream_t s);
+int tp_musa_rope_neox(const void* input, const void* cos_t, const void* sin_t, void* output,
+                      int dtype, int table_dtype, int64_t batch, int64_t heads, int64_t tokens,
+                      int64_t half_dim, int negate_sin, musaStream_t s);
 int tp_musa_silu_mul(const void* gate, const void* up, void* out, int dtype, int64_t n,
                      musaStream_t s);
 int tp_musa_silu_and_mul(const void* input, void* out, int dtype, int64_t rows, int64_t d,
                          musaStream_t s);
+int tp_musa_silu_and_mul_bwd(const void* grad, const void* input, void* grad_in, int dtype,
+                             int64_t rows, int64_t d, musaStream_t s);
+int tp_musa_repeat_kv(const void* src, void* dst, int dtype, int64_t b, int64_t h_kv, int64_t rep,
+                      int64_t seq_len, int64_t head_dim, musaStream_t s);
+int tp_musa_gqa_decode_attn(const void* q, const void* k, const void* v, void* out, void* partial_o,
+                            float* partial_m, float* partial_l, int dtype, int64_t b, int64_t h_q,
+                            int64_t h_kv, int64_t skv, int64_t head_dim, int num_splits,
+                            float scale, musaStream_t s);
 
 // NN Activations, Losses & Spatial (kernels/nn_act.mu, kernels/nn_ops.mu)
 int tp_musa_embedding_fwd(const void* weight, const void* indices, void* out, int dtype,

@@ -50,6 +50,7 @@ std::optional<mudnnDataType_t> mudnn_dtype(DType dtype) {
 namespace {
 struct MudnnThreadHandles {
     std::array<mudnnHandle_t, kMaxDevices> handles{};
+    std::array<musaStream_t, kMaxDevices> streams{};
 };
 MudnnThreadHandles* mudnn_thread_handles() {
     // Leaked on purpose: destroying a handle during interpreter teardown can
@@ -61,20 +62,29 @@ MudnnThreadHandles* mudnn_thread_handles() {
 
 mudnnHandle_t handle(int index) {
     if (index < 0 || index >= kMaxDevices) return nullptr;
-    mudnnHandle_t& h = mudnn_thread_handles()->handles[index];
+    MudnnThreadHandles* local = mudnn_thread_handles();
+    mudnnHandle_t& h = local->handles[index];
     if (h == nullptr) {
         DeviceGuard guard(index);
         if (!ok(mudnnCreate(&h))) return nullptr;
+        local->streams[index] = nullptr;
     }
-    if (!ok(mudnnSetStream(h, stream(index)))) return nullptr;
+    const musaStream_t s = stream(index);
+    if (local->streams[index] != s) {
+        if (!ok(mudnnSetStream(h, s))) return nullptr;
+        local->streams[index] = s;
+    }
     return h;
 }
 
 void mudnn_unbind_stream(int index, musaStream_t s) {
     if (index < 0 || index >= kMaxDevices || s == nullptr) return;
-    mudnnHandle_t h = mudnn_thread_handles()->handles[index];
-    if (h != nullptr) {
-        (void)mudnnSetStream(h, default_stream(index));
+    MudnnThreadHandles* local = mudnn_thread_handles();
+    mudnnHandle_t h = local->handles[index];
+    if (h != nullptr && local->streams[index] == s) {
+        const musaStream_t def = default_stream(index);
+        (void)mudnnSetStream(h, def);
+        local->streams[index] = def;
     }
 }
 

@@ -147,24 +147,28 @@ std::optional<Tensor> matmul_native(const Tensor& a, const Tensor& b, double alp
         MatrixOperand lhs = as_matrix_2d(a2d);
         MatrixOperand rhs = as_matrix_2d(b);
 
-        // Try muBLASLt fused bias epilogue when bias is 1D contiguous of length n.
-        if (bias != nullptr && bias->defined() && bias->dim() == 1 && bias->size(0) == n &&
-            bias->dtype() == dtype && bias->device().is_privateuse1() &&
-            index_of(bias->device()) == index) {
-            Tensor bc = contiguous_on_device(*bias);
-            if (gemm_lt_bias(dtype, rhs.transposed, lhs.transposed, n, m_total, k, alpha,
-                             rhs.storage.data_ptr(), rhs.lda, lhs.storage.data_ptr(), lhs.lda, 0.0,
-                             out.data_ptr(), n, out.data_ptr(), n, bc.data_ptr(), index)) {
-                return out;
-            }
-        }
-
+        // Execute GEMM via muBLAS GemmEx (peak Tensor Core kernel on S4000/S5000)
+        // followed by a 128-bit vectorized row-broadcast bias add when 1D bias is
+        // provided, avoiding muBLASLt epilogue heuristic overhead and workspace allocs.
         if (!gemm(dtype, rhs.transposed, lhs.transposed, n, m_total, k, alpha,
                   rhs.storage.data_ptr(), rhs.lda, lhs.storage.data_ptr(), lhs.lda, 0.0,
                   out.data_ptr(), n, index)) {
             return std::nullopt;
         }
-        if (bias != nullptr && bias->defined()) out.add_(*bias);
+        if (bias != nullptr && bias->defined()) {
+            const auto code = dtype_code(dtype);
+            if (code && bias->dim() == 1 && bias->size(0) == n && bias->dtype() == dtype &&
+                bias->device().is_privateuse1() && index_of(bias->device()) == index) {
+                Tensor bc = contiguous_on_device(*bias);
+                DeviceGuard guard(index);
+                check_launch(tp_musa_binary_row_broadcast(out.data_ptr(), out.data_ptr(),
+                                                          bc.data_ptr(), *code, /*BIN_ADD=*/0,
+                                                          m_total, n, stream(index)),
+                             "linear_bias_add");
+            } else {
+                out.add_(*bias);
+            }
+        }
         return out;
     }
 
@@ -295,6 +299,31 @@ Tensor mm_kernel(const Tensor& self, const Tensor& mat2) {
 }
 
 Tensor bmm_kernel(const Tensor& self, const Tensor& mat2) {
+    if (self.dim() == 3 && mat2.dim() == 3 && self.device().is_privateuse1() &&
+        mat2.device().is_privateuse1() && self.dtype() == mat2.dtype() &&
+        blas_dtype_ok(self.dtype())) {
+        const int index = index_of(self.device());
+        const int64_t b = self.size(0);
+        const int64_t m = self.size(1);
+        const int64_t k = self.size(2);
+        const int64_t n = mat2.size(2);
+        if (index_of(mat2.device()) == index && mat2.size(0) == b && mat2.size(1) == k) {
+            Tensor out = empty_on({b, m, n}, self.dtype(), index);
+            if (b == 0 || m == 0 || n == 0) return out;
+            if (k == 0) {
+                out.zero_();
+                return out;
+            }
+            MatrixOperand lhs = as_batched_3d(self);
+            MatrixOperand rhs = as_batched_3d(mat2);
+            if (gemm_strided_batched(self.dtype(), rhs.transposed, lhs.transposed, n, m, k, 1.0,
+                                     rhs.storage.data_ptr(), rhs.lda, rhs.batch_stride,
+                                     lhs.storage.data_ptr(), lhs.lda, lhs.batch_stride, 0.0,
+                                     out.data_ptr(), n, m * n, b, index)) {
+                return out;
+            }
+        }
+    }
     if (auto r = matmul_native(self, mat2, 1.0)) return *r;
     return audited_host_fallback<"bmm", sig::bmm>(self, mat2);
 }

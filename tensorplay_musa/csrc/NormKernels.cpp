@@ -378,7 +378,8 @@ Tensor affine_f32(const std::optional<Tensor>& p, const std::vector<int64_t>& no
 
 std::optional<std::tuple<Tensor, Tensor, Tensor>> layer_norm_forward(
     const Tensor& input, const std::vector<int64_t>& normalized_shape,
-    const std::optional<Tensor>& weight, const std::optional<Tensor>& bias, double eps) {
+    const std::optional<Tensor>& weight, const std::optional<Tensor>& bias, double eps,
+    bool need_stats = true) {
     if (!input.device().is_privateuse1()) return std::nullopt;
     const int index = index_of(input.device());
     if (!native_float(input.dtype(), index) || input.numel() == 0) return std::nullopt;
@@ -394,11 +395,14 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> layer_norm_forward(
     int64_t inner = 1;
     for (int64_t s : normalized_shape) inner *= s;
     const int64_t outer = x.numel() / inner;
-    const auto shape = stats_shape(input, normalized_shape);
 
     Tensor y = empty_on(x.sizes().vec(), x.dtype(), index);
-    Tensor mean = empty_on(shape, DType::Float32, index);
-    Tensor rstd = empty_on(shape, DType::Float32, index);
+    Tensor mean, rstd;
+    if (need_stats) {
+        const auto shape = stats_shape(input, normalized_shape);
+        mean = empty_on(shape, DType::Float32, index);
+        rstd = empty_on(shape, DType::Float32, index);
+    }
 
     Tensor w_t, b_t;
     DType param_dt = x.dtype();
@@ -420,9 +424,10 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> layer_norm_forward(
     DeviceGuard guard(index);
     check_launch(tp_musa_layer_norm_fwd(
                      x.data_ptr(), has_w ? w_t.data_ptr() : nullptr,
-                     has_b ? b_t.data_ptr() : nullptr, y.data_ptr(), mean.data_ptr<float>(),
-                     rstd.data_ptr<float>(), *xcode, *pcode, outer, inner, static_cast<float>(eps),
-                     stream(index)),
+                     has_b ? b_t.data_ptr() : nullptr, y.data_ptr(),
+                     need_stats ? mean.data_ptr<float>() : nullptr,
+                     need_stats ? rstd.data_ptr<float>() : nullptr, *xcode, *pcode, outer, inner,
+                     static_cast<float>(eps), stream(index)),
                  "layer_norm_fwd");
     return std::make_tuple(y, mean, rstd);
 }
@@ -535,7 +540,8 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> layer_norm_backward(
 Tensor layer_norm_kernel(const Tensor& input, const std::vector<int64_t>& normalized_shape,
                          const std::optional<Tensor>& weight, const std::optional<Tensor>& bias,
                          double eps) {
-    if (auto r = layer_norm_forward(input, normalized_shape, weight, bias, eps)) {
+    if (auto r = layer_norm_forward(input, normalized_shape, weight, bias, eps,
+                                    /*need_stats=*/false)) {
         return std::get<0>(*r);
     }
     return audited_host_fallback<"layer_norm", sig::layer_norm>(input, normalized_shape,

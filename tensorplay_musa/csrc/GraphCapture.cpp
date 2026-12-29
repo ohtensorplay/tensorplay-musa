@@ -40,23 +40,33 @@ int guarded(const Body& body) {
 void reset_instance(GraphInstance* g) {
     std::lock_guard<std::mutex> lock(g->lock);
     if (g->capturing && g->capture_stream != nullptr) {
-        DeviceGuard guard(g->device);
-        musaGraph_t discarded = nullptr;
-        musaStreamEndCapture(g->capture_stream, &discarded);
-        if (discarded != nullptr) musaGraphDestroy(discarded);
+        try {
+            DeviceGuard guard(g->device);
+            musaGraph_t discarded = nullptr;
+            if (musaStreamEndCapture(g->capture_stream, &discarded) != musaSuccess) {
+                (void)musaGetLastError();
+            }
+            if (discarded != nullptr) musaGraphDestroy(discarded);
+        } catch (...) {
+            (void)musaGetLastError();
+        }
         end_allocate_to_pool(g->device, g->capture_stream, g->pool_id);
         g->capturing = false;
     }
     if (g->exec != nullptr) {
-        musaGraphExecDestroy(g->exec);
+        if (musaGraphExecDestroy(g->exec) != musaSuccess) (void)musaGetLastError();
         g->exec = nullptr;
     }
     if (g->graph != nullptr) {
-        musaGraphDestroy(g->graph);
+        if (musaGraphDestroy(g->graph) != musaSuccess) (void)musaGetLastError();
         g->graph = nullptr;
     }
     if (g->owns_pool && g->pool_id != 0) {
-        release_pool(g->device, g->pool_id);
+        try {
+            release_pool(g->device, g->pool_id);
+        } catch (...) {
+            (void)musaGetLastError();
+        }
     }
     g->pool_id = 0;
     g->owns_pool = false;
@@ -88,7 +98,11 @@ void* tp_musa_graph_create() { return new GraphInstance(); }
 void tp_musa_graph_destroy(void* handle) {
     if (handle == nullptr) return;
     auto* g = static_cast<GraphInstance*>(handle);
-    reset_instance(g);
+    try {
+        reset_instance(g);
+    } catch (...) {
+        (void)musaGetLastError();
+    }
     delete g;
 }
 
@@ -162,7 +176,11 @@ int tp_musa_graph_capture_end(void* handle) {
             const musaError_t st = musaStreamEndCapture(g->capture_stream, &graph);
             end_allocate_to_pool(g->device, g->capture_stream, g->pool_id);
             g->capturing = false;
-            TP_MUSA_CHECK(st);
+            if (st != musaSuccess) {
+                (void)musaGetLastError();
+                if (graph != nullptr) musaGraphDestroy(graph);
+                TP_MUSA_CHECK(st);
+            }
         }
         TP_CHECK(graph != nullptr,
                  "the device discarded the recording; a recorded sequence must hold "

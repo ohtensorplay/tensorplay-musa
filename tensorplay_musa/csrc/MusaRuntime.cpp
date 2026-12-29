@@ -39,6 +39,13 @@ ThreadStreams& thread_streams() {
     return ts;
 }
 
+// Thread-local active MUSA device cache: avoids a musaGetDevice() driver call
+// on every kernel launch / DeviceGuard when staying on the same device.
+int& tl_current_device() {
+    thread_local int dev = -1;
+    return dev;
+}
+
 void check_index(int index) {
     const int count = device_count();
     TP_CHECK(index >= 0 && index < count, "invalid MUSA device index ", index, " (", count,
@@ -57,14 +64,20 @@ int device_count() noexcept {
 }
 
 int current_device() {
+    int& cached = tl_current_device();
+    if (cached >= 0) return cached;
     int index = 0;
     TP_MUSA_CHECK(musaGetDevice(&index));
+    cached = index;
     return index;
 }
 
 void set_device(int index) {
+    int& cached = tl_current_device();
+    if (cached == index) return;
     check_index(index);
     TP_MUSA_CHECK(musaSetDevice(index));
+    cached = index;
 }
 
 const DeviceProperties& device_properties(int index) {
@@ -179,15 +192,21 @@ DeviceGuard::DeviceGuard(int index) : previous_(current_device()), current_(inde
 }
 
 DeviceGuard::~DeviceGuard() {
-    if (current_ != previous_) musaSetDevice(previous_);
+    if (current_ != previous_) {
+        if (musaSetDevice(previous_) == musaSuccess) {
+            tl_current_device() = previous_;
+        }
+    }
 }
 
 musaStream_t default_stream(int index) {
+    if (index >= 0 && index < kMaxDevices) {
+        musaStream_t s = g_default_streams[index].load(std::memory_order_acquire);
+        if (s != nullptr) return s;
+    }
     check_index(index);
-    musaStream_t s = g_default_streams[index].load(std::memory_order_acquire);
-    if (s != nullptr) return s;
     std::lock_guard<std::mutex> lock(g_stream_lock);
-    s = g_default_streams[index].load(std::memory_order_relaxed);
+    musaStream_t s = g_default_streams[index].load(std::memory_order_relaxed);
     if (s == nullptr) {
         DeviceGuard guard(index);
         TP_MUSA_CHECK(musaStreamCreateWithFlags(&s, musaStreamNonBlocking));
@@ -197,9 +216,14 @@ musaStream_t default_stream(int index) {
 }
 
 musaStream_t stream(int index) {
+    if (index >= 0 && index < kMaxDevices) {
+        if (musaStream_t cur = thread_streams().current[index]; cur != nullptr) return cur;
+        if (musaStream_t def = g_default_streams[index].load(std::memory_order_acquire);
+            def != nullptr) {
+            return def;
+        }
+    }
     check_index(index);
-    musaStream_t cur = thread_streams().current[index];
-    if (cur != nullptr) return cur;
     return default_stream(index);
 }
 

@@ -403,7 +403,7 @@ std::tuple<Tensor, Tensor> slogdet_kernel(const Tensor& A) {
     }
     auto [lu, piv, info] = lu_factor_ex_kernel(A, true, false);
     (void)info;
-    // Extract diagonal of U and pivot parity on host (tiny O(B*N) vector) for exact sign & logabsdet.
+    // Extract diagonal of U and pivot sign on host (tiny O(B*N) vector) for exact sign & logabsdet.
     Tensor diag = lu.diagonal(0, -2, -1).contiguous();
     Tensor diag_f64 = diag.dtype() == DType::Float64 ? diag : to_dtype(diag, DType::Float64);
     std::vector<double> h_diag(static_cast<size_t>(batches * n));
