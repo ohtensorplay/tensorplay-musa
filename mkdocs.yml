@@ -41,4 +41,5 @@ nav:
   - Installation & Build: installation.md
   - Capabilities: capabilities.md
   - Architecture & Benchmarks: architecture.md
+  - Silicon Bring-Up: silicon-bringup.md
   - Contributing: https://github.com/ohtensorplay/tensorplay-musa/blob/main/CONTRIBUTING.md

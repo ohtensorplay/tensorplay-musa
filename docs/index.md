@@ -47,6 +47,8 @@ print(y.item())
   distributed MCCL, and custom extensions
 - [Architecture & Benchmarks](architecture.md) — structural design,
   verification tiers, and hardware acceptance gate
+- [Silicon Bring-Up](silicon-bringup.md) — reproducible MTT S4000 / S5000
+  bring-up runbook, acceptance gates, and `tp_observability` evidence locking
 
 Source, issues, and releases live at
 [ohtensorplay/tensorplay-musa](https://github.com/ohtensorplay/tensorplay-musa).
