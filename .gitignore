@@ -19,4 +19,6 @@ musified/
 # Internal design docs & agent rules (never commit to public repo)
 devdoc/
 devdocs/
+**/devdoc/
+docs/design/
 AGENTS.md
