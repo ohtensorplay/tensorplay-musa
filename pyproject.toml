@@ -78,12 +78,18 @@ exclude = [
     "**/.github/**",
     "build/**",
     "dist/**",
+    "runs/**",
+    "*.egg-info/**",
+    "devdoc/**",
+    "devdocs/**",
+    "docs/design/**",
+    "AGENTS.md",
 ]
 
 [tool.ruff]
 line-length = 120
 target-version = "py311"
-extend-exclude = ["build", "dist", "refs"]
+extend-exclude = ["build", "dist", "runs", "devdoc"]
 
 [tool.ruff.lint]
 select = ["F", "E4", "E7", "E9"]

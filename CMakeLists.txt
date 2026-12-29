@@ -84,26 +84,30 @@ if(NOT TP_MUSA_FOUND)
 endif()
 
 # ---------------------------------------------------------------------------
-# 4. Resolve TensorPlay (`libp10.so` + headers) via installed Python package
+# 4. Resolve TensorPlay (`libp10.so` + headers) via installed package or overrides
 # ---------------------------------------------------------------------------
-execute_process(
-  COMMAND "${Python_EXECUTABLE}" -c
-          "from tensorplay.utils import cpp_extension as e; print('|'.join(e.include_paths())); print('|'.join(e.library_paths()))"
-  RESULT_VARIABLE _tp_probe_rc
-  OUTPUT_VARIABLE _tp_probe_out
-  ERROR_VARIABLE _tp_probe_err
-  OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(NOT DEFINED TP_INCLUDE_DIRS OR NOT DEFINED TP_LIBRARY_DIRS)
+  execute_process(
+    COMMAND ${CMAKE_COMMAND} -E env TENSORPLAY_DEVICE_BACKEND_AUTOLOAD=0
+            "${Python_EXECUTABLE}" -c
+            "from tensorplay.utils import cpp_extension as e; print('|'.join(e.include_paths())); print('|'.join(e.library_paths()))"
+    RESULT_VARIABLE _tp_probe_rc
+    OUTPUT_VARIABLE _tp_probe_out
+    ERROR_VARIABLE _tp_probe_err
+    OUTPUT_STRIP_TRAILING_WHITESPACE)
 
-if(NOT _tp_probe_rc EQUAL 0)
-  message(FATAL_ERROR
-    "Installed `tensorplay` package headers/libp10 not found via ${Python_EXECUTABLE}:\n${_tp_probe_err}")
+  if(NOT _tp_probe_rc EQUAL 0)
+    message(FATAL_ERROR
+      "Installed `tensorplay` package headers/libp10 not found via ${Python_EXECUTABLE}:\n${_tp_probe_err}\n"
+      "You may also pass -DTP_INCLUDE_DIRS=... -DTP_LIBRARY_DIRS=... explicitly.")
+  endif()
+
+  string(REPLACE "\n" ";" _tp_probe_lines "${_tp_probe_out}")
+  list(GET _tp_probe_lines 0 _tp_inc_raw)
+  list(GET _tp_probe_lines 1 _tp_lib_raw)
+  string(REPLACE "|" ";" TP_INCLUDE_DIRS "${_tp_inc_raw}")
+  string(REPLACE "|" ";" TP_LIBRARY_DIRS "${_tp_lib_raw}")
 endif()
-
-string(REPLACE "\n" ";" _tp_probe_lines "${_tp_probe_out}")
-list(GET _tp_probe_lines 0 _tp_inc_raw)
-list(GET _tp_probe_lines 1 _tp_lib_raw)
-string(REPLACE "|" ";" TP_INCLUDE_DIRS "${_tp_inc_raw}")
-string(REPLACE "|" ";" TP_LIBRARY_DIRS "${_tp_lib_raw}")
 
 find_library(TP_P10_LIBRARY
   NAMES p10
@@ -174,13 +178,13 @@ foreach(_f IN LISTS TP_MUSA_ALL_CSRC)
 endforeach()
 list(SORT TP_MUSA_KERNEL_GLUE_SOURCES)
 
-set(_host_opt_flag "-O3")
+set(_host_opt_flags -O3 -DNDEBUG)
 if(TP_MUSA_FAST_BUILD)
-  set(_host_opt_flag "-O1")
+  set(_host_opt_flags -O1)
 endif()
 
 set(_host_common_flags
-  ${_host_opt_flag}
+  ${_host_opt_flags}
   -fPIC
   -pipe
   -Wall

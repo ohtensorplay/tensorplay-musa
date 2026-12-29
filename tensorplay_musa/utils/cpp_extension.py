@@ -168,13 +168,14 @@ def _runtime_stamp() -> list[list[object]]:
 def _toolchain(extra_include_paths: Sequence[str] = ()) -> _Toolchain:
     _build.require_toolchain()
     includes = [f"-I{path}" for path in _build.include_dirs(extra_include_paths)]
-    host_opt = "-O1" if _env_enabled("TP_MUSA_FAST_BUILD") else "-O3"
+    fast_host = _env_enabled("TP_MUSA_FAST_BUILD")
+    host_opt = ("-O1",) if fast_host else ("-O3", "-DNDEBUG")
     return _Toolchain(
         host=_host_compiler_cmd(),
         device=_device_compiler_cmd(),
         host_flags=(
             "-std=c++20",
-            host_opt,
+            *host_opt,
             "-fPIC",
             "-pipe",
             "-pthread",
@@ -185,6 +186,7 @@ def _toolchain(extra_include_paths: Sequence[str] = ()) -> _Toolchain:
         device_flags=(
             "-std=c++20",
             "-O3",
+            "-DNDEBUG",
             "-fPIC",
             "-g0",
             "-DTP_MUSA=1",
@@ -934,9 +936,13 @@ def _custom_search_dirs() -> list[str]:
     return dirs
 
 
-def load_custom_ops(*paths: str, verbose: bool = False) -> list[ctypes.CDLL]:
-    """Load one or more pre-built shared libraries with ``RTLD_GLOBAL``."""
-    handles: list[ctypes.CDLL] = []
+def load_custom_ops(*paths: str, verbose: bool = False) -> list[str]:
+    """Load one or more pre-built shared libraries with ``RTLD_GLOBAL``.
+
+    Returns the resolved paths of the loaded libraries while keeping their
+    ``ctypes.CDLL`` handles alive for the lifetime of the process.
+    """
+    loaded: list[str] = []
     for raw in paths:
         if not raw:
             continue
@@ -954,8 +960,8 @@ def load_custom_ops(*paths: str, verbose: bool = False) -> list[ctypes.CDLL]:
                 if verbose:
                     print(f"loading custom MUSA ops: {resolved}", file=sys.stderr)
                 _CUSTOM_HANDLES[resolved] = ctypes.CDLL(resolved, mode=ctypes.RTLD_GLOBAL)
-            handles.append(_CUSTOM_HANDLES[resolved])
-    return handles
+        loaded.append(resolved)
+    return loaded
 
 
 def resolve_symbol(name: str, library: ctypes.CDLL | None = None):

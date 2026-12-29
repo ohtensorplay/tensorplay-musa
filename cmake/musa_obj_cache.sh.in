@@ -20,8 +20,15 @@ real="@TP_MUSA_MCC@"
 cache="${TP_MUSA_OBJ_CACHE_DIR:-@TP_MUSA_OBJ_CACHE_DIR@}"
 mkdir -p "$cache" 2>/dev/null || true
 
+# Support being invoked either as `musa_obj_cache.sh [flags...]` OR as a
+# CMake compiler launcher `musa_obj_cache.sh /path/to/mcc [flags...]`.
+if [ "${1:-}" = "$real" ]; then
+  shift
+fi
+
 out=""
 depfile=""
+mt_target=""
 src=""
 filtered=()
 
@@ -42,6 +49,7 @@ while [ $i -le $argc ]; do
       continue
       ;;
     -MT|-MQ)
+      mt_target="${argv[$i]:-}"
       i=$((i+2))
       continue
       ;;
@@ -84,7 +92,11 @@ if [ -f "$entry_obj" ] && [ -f "$manifest" ]; then
   if sha256sum -c --status "$manifest" 2>/dev/null; then
     cp "$entry_obj" "$out" || exec "$real" "$@"
     if [ -n "$depfile" ] && [ -f "$entry_dep" ]; then
-      cp "$entry_dep" "$depfile" 2>/dev/null || true
+      if [ -n "$mt_target" ]; then
+        sed "1s|^[^:]*:|${mt_target}:|" "$entry_dep" > "$depfile" 2>/dev/null || cp "$entry_dep" "$depfile"
+      else
+        cp "$entry_dep" "$depfile" 2>/dev/null || true
+      fi
     fi
     exit 0
   fi

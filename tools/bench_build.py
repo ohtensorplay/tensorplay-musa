@@ -4,13 +4,13 @@
 Measures:
   1. Cold clean build (fresh build dir + fresh ccache)
   2. Warm no-op build (proves zero unnecessary rebuilds)
-  3. 1-file incremental rebuild (modifies 1 real symbol in a .cpp TU, proving
-     the old `_build.py` full-47-file rebuild bug is completely eliminated!)
+  3. 1-file incremental rebuild (modifies 1 real symbol in a .cpp TU, verifying
+     only the edited TU and fast relink run)
   4. Warm-ccache clean build (wiped build dir, hot ccache — verifies ccache hit rate)
   5. Depfile health check (`tools/check_depfiles.py` == 0 frozen objects)
 
 Usage:
-    python tools/bench_build.py --preset musa-dev-mp31
+    python tools/bench_build.py --preset musa-perf-mp22
     python tools/bench_build.py --preset musa-dev-mp22 --target-cpp MusaRuntime.cpp
 """
 
@@ -83,6 +83,7 @@ def main(argv: list[str] | None = None) -> int:
     env = os.environ.copy()
     env.update(
         {
+            "TENSORPLAY_DEVICE_BACKEND_AUTOLOAD": "0",
             "CCACHE_DIR": str(ccache_dir),
             "CCACHE_COMPILERCHECK": "content",
             "CCACHE_SLOPPINESS": "pch_defines,time_macros,include_file_mtime",

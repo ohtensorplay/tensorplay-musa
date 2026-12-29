@@ -4,8 +4,9 @@ Resolution order (zero first-import compile latency when prebuilt):
   1. Explicit ``TP_MUSA_LIBRARY_PATH`` override.
   2. Prebuilt ``_C_musa.so`` bundled in ``tensorplay_musa/`` (from CMake /
      scikit-build-core wheel install).
-  3. Local CMake preset build tree (``build/musa-dev-mp31/_C_musa.so``,
-     ``build/musa-dev-mp22/_C_musa.so``, ``build/musa-release/_C_musa.so``,
+  3. Local CMake preset build tree (``build/musa-release/_C_musa.so``,
+     ``build/musa-perf-mp31/_C_musa.so``, ``build/musa-perf-mp22/_C_musa.so``,
+     ``build/musa-dev-mp31/_C_musa.so``, ``build/musa-dev-mp22/_C_musa.so``,
      or ``build/skbuild/_C_musa.so``).
   4. Fallback incremental JIT compile via :mod:`tensorplay_musa.utils.cpp_extension`
      (per-object depfile cache + ccache + fast linker + Clang PCH — never
@@ -117,6 +118,8 @@ def _find_prebuilt_library() -> str | None:
     for cand in (
         os.path.join(_PKG_DIR, "_C_musa.so"),
         os.path.join(_REPO_DIR, "build", "musa-release", "_C_musa.so"),
+        os.path.join(_REPO_DIR, "build", "musa-perf-mp31", "_C_musa.so"),
+        os.path.join(_REPO_DIR, "build", "musa-perf-mp22", "_C_musa.so"),
         os.path.join(_REPO_DIR, "build", "musa-dev-mp31", "_C_musa.so"),
         os.path.join(_REPO_DIR, "build", "musa-dev-mp31-clang", "_C_musa.so"),
         os.path.join(_REPO_DIR, "build", "musa-dev-mp22", "_C_musa.so"),

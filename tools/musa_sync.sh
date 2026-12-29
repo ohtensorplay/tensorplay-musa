@@ -35,6 +35,9 @@ sync_musa() {
         --exclude='.git/' \
         --exclude='build/' \
         --exclude='dist/' \
+        --exclude='runs/' \
+        --exclude='devdoc/' \
+        --exclude='AGENTS.md' \
         --exclude='*.egg-info/' \
         --exclude='__pycache__/' \
         --exclude='*.pyc' \
@@ -56,6 +59,9 @@ sync_main() {
         --exclude='.git/' \
         --exclude='build/' \
         --exclude='dist/' \
+        --exclude='runs/' \
+        --exclude='devdoc/' \
+        --exclude='AGENTS.md' \
         --exclude='*.egg-info/' \
         --exclude='__pycache__/' \
         --exclude='*.pyc' \
@@ -63,13 +69,12 @@ sync_main() {
         --exclude='.ruff_cache/' \
         --exclude='.tp_cache/' \
         --exclude='docs/' \
-        --exclude='devdoc/' \
         --exclude='refs/' \
         --exclude='test/' \
         --exclude='benchmark/' \
         --exclude='third_party/' \
         --exclude='tensorplay/lib/' \
-        --exclude='tensorplay/_C*' \
+        --exclude='tensorplay/_C/*.so*' \
         --exclude='*.so' \
         --exclude='*.so.*' \
         "${MAIN_DIR}/" \

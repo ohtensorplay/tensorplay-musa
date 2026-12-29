@@ -9,6 +9,7 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+runs/
 .pytest_cache/
 .ruff_cache/
 .cache/

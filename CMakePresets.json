@@ -20,7 +20,7 @@
     },
     {
       "name": "musa-dev-mp31",
-      "displayName": "MTT S5000 (mp_31) Fast Dev Build (Ninja + ccache + fast linker)",
+      "displayName": "MTT S5000 (mp_31) Fast Dev Build (host -O1, device -O3)",
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
@@ -40,8 +40,27 @@
     },
     {
       "name": "musa-dev-mp22",
-      "displayName": "MTT S4000 (mp_22) Fast Dev Build",
+      "displayName": "MTT S4000 (mp_22) Fast Dev Build (host -O1, device -O3)",
       "inherits": "musa-dev-mp31",
+      "cacheVariables": {
+        "TP_MUSA_ARCH_LIST": "22"
+      }
+    },
+    {
+      "name": "musa-perf-mp31",
+      "displayName": "MTT S5000 (mp_31) Peak Perf Build (host & device -O3 -DNDEBUG)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "TP_MUSA_ARCH_LIST": "31",
+        "TP_MUSA_FAST_BUILD": "OFF",
+        "TP_MUSA_UNITY_BUILD": "OFF"
+      }
+    },
+    {
+      "name": "musa-perf-mp22",
+      "displayName": "MTT S4000 (mp_22) Peak Perf Build (host & device -O3 -DNDEBUG)",
+      "inherits": "musa-perf-mp31",
       "cacheVariables": {
         "TP_MUSA_ARCH_LIST": "22"
       }
@@ -71,6 +90,14 @@
     {
       "name": "musa-dev-mp22",
       "configurePreset": "musa-dev-mp22"
+    },
+    {
+      "name": "musa-perf-mp31",
+      "configurePreset": "musa-perf-mp31"
+    },
+    {
+      "name": "musa-perf-mp22",
+      "configurePreset": "musa-perf-mp22"
     },
     {
       "name": "musa-release",

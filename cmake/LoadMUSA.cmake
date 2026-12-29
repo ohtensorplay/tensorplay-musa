@@ -246,13 +246,18 @@ if(TP_MUSA_USE_CCACHE)
           CACHE INTERNAL "Verified ccache launcher for mcc" FORCE)
       message(STATUS "MUSA mcc cache: ccache direct mode VERIFIED (depfiles preserved)")
     else()
-      set(TP_MUSA_OBJ_CACHE_DIR "${CMAKE_BINARY_DIR}/musa_obj_cache" CACHE PATH "Fallback mcc object cache dir")
+      if(DEFINED ENV{TP_MUSA_OBJ_CACHE_DIR} AND NOT "$ENV{TP_MUSA_OBJ_CACHE_DIR}" STREQUAL "")
+        set(_default_obj_cache "$ENV{TP_MUSA_OBJ_CACHE_DIR}")
+      else()
+        set(_default_obj_cache "${CMAKE_BINARY_DIR}/musa_obj_cache")
+      endif()
+      set(TP_MUSA_OBJ_CACHE_DIR "${_default_obj_cache}" CACHE PATH "Fallback mcc object cache dir")
       set(_wrapper "${CMAKE_BINARY_DIR}/bin/musa_obj_cache.sh")
       file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/bin" "${TP_MUSA_OBJ_CACHE_DIR}")
       configure_file("${CMAKE_CURRENT_LIST_DIR}/musa_obj_cache.sh.in" "${_wrapper}" @ONLY)
       execute_process(COMMAND chmod 755 "${_wrapper}")
       set(TP_MUSA_DEVICE_LAUNCHER "${_wrapper}" CACHE INTERNAL "Content-hash fallback cache wrapper for mcc" FORCE)
-      message(STATUS "MUSA mcc cache: ccache direct probe failed; using content-hash wrapper (${_wrapper})")
+      message(STATUS "MUSA mcc cache: ccache direct probe failed; using content-hash wrapper (${_wrapper}, cache=${TP_MUSA_OBJ_CACHE_DIR})")
     endif()
   endif()
 endif()
@@ -338,9 +343,12 @@ endif()
 # ---------------------------------------------------------------------------
 # 7. Helper: Compile one `.mu` device TU with depfile + Ninja job pool + cache
 # ---------------------------------------------------------------------------
+# Device `.mu` kernels ALWAYS compile with `-O3 -DNDEBUG` even when
+# `TP_MUSA_FAST_BUILD=ON` compiles host C++ glue at `-O1`.
 set(TP_MUSA_DEVICE_COMPILE_FLAGS
   -std=c++20
   -O3
+  -DNDEBUG
   -fPIC
   -g0
   -DTP_MUSA=1
