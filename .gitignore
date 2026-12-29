@@ -15,3 +15,8 @@ dist/
 compile_commands.json
 .tp_musify_stamp.json
 musified/
+
+# Internal design docs & agent rules (never commit to public repo)
+devdoc/
+devdocs/
+AGENTS.md
