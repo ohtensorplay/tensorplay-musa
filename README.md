@@ -5,13 +5,17 @@
 <h1 align="center">tensorplay-musa</h1>
 
 <p align="center">
-  Moore Threads <b>MUSA</b> native backend for <a href="https://github.com/bluemoon-o2/TensorPlay">TensorPlay</a> — part of the <a href="https://www.tensorplay.cn/">TensorPlay Mega</a> ecosystem.<br>
+  Next-generation Moore Threads <b>MUSA</b> backend for
+  <a href="https://github.com/bluemoon-o2/TensorPlay">TensorPlay</a> — pure
+  <code>PrivateUse1</code> / StableABI v1.0 accelerator support for
+  <b>MTT S4000 (<code>mp_22</code>)</b> and <b>MTT S5000 / PH1 (<code>mp_31</code>+)</b>
+  in the <a href="https://www.tensorplay.cn/">TensorPlay Mega</a> ecosystem.<br>
   <sub>Travel light. Reach the frontier.</sub>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License"></a>
-  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python"></a>
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-blue" alt="Python"></a>
   <a href="https://github.com/ohtensorplay/tensorplay-musa/actions/workflows/build_and_test.yml"><img src="https://img.shields.io/github/actions/workflow/status/ohtensorplay/tensorplay-musa/build_and_test.yml?style=flat-square&label=build%20%26%20test" alt="build and test"></a>
   <a href="https://github.com/ohtensorplay/tensorplay-musa/actions/workflows/lint.yml"><img src="https://img.shields.io/github/actions/workflow/status/ohtensorplay/tensorplay-musa/lint.yml?style=flat-square&label=lint" alt="lint"></a>
 </p>
@@ -26,15 +30,6 @@
 
 ---
 
-A production out-of-tree backend that runs TensorPlay on Moore Threads MUSA GPUs
-(MTT S80/S4000 and later) through the full MUSA SDK stack: **muBLAS / muBLASLt**
-for dense, FP8, and fused-epilogue matrix products, **muDNN** for NCHW/NHWC
-convolutions and FlashAttention (including variable-length sequences), **muFFT**
-for spectral transforms, **muSOLVER** for dense linear algebra, **muSPARSE** for
-sparse matrix multiplication, and **MCCL** for distributed collectives.  It fills
-TensorPlay's `PrivateUse1` slot and registers the `"musa"` device; the backend
-contract is documented in [Adding a device backend].
-
 ```python
 import tensorplay as tp
 import tensorplay_musa
@@ -44,174 +39,191 @@ y = (x @ x.t()).relu().sum()
 print(y.item())
 ```
 
-## Install
+## Why Next-Gen `tensorplay-musa` (Surpassing `torch_musa`)
 
-Requires TensorPlay, the MUSA SDK (`>= 5.2`, under `MUSA_HOME`, default
-`/usr/local/musa`), a host C++ compiler, and `mcc`.
+`tensorplay-musa` is engineered from scratch around TensorPlay's **StableABI v1.0**
+without PyTorch core patches (`torch_patches/`), without destructive regex ATen
+porting (`cuda_porting.py`), and without `torchada`-style runtime monkey-patching:
+
+| Dimension | `torch_musa` Bottleneck | Next-Gen `tensorplay-musa` Advantage |
+| :--- | :--- | :--- |
+| **Runtime & Dispatch** | Heavy PyTorch `PrivateUse1` + `torch_patches` + `torchada` glue; silent CPU fallbacks | Thin StableABI v1.0 C++ plugin (zero core patches), wired `pinned_allocator`/`record_stream`, `RTLD_GLOBAL` raw allocator ABI (`tp_musa_raw_alloc`/`delete`), and built-in **host-fallback auditor** (`count_host_fallbacks`, `forbid_host_fallbacks`) |
+| **Build & Dev Velocity ("磨刀")** | Monolithic PyTorch + ATen + `mutlass` rebuilds; fragile regex porting | CMake + Ninja + `ccache` (host & `mcc` with content-hash fallback) + fast linker (`mold`/`lld`/`gold`) + Clang lazy PCH + split TUs + arch pruning (`TP_MUSA_ARCH_LIST`) + `--offload-compress` + deterministic content-hash `musify` + zero-frozen-depfile auditing |
+| **Arch-Aware Kernels (`mp_22` vs `mp_31`)** | Fragmented across `torch_musa` + `mate` + `mutlass`; `warpSize` & FP8 fallback pitfalls | First-class runtime & compile-time arch traits: `mp_22` (S4000, `warp_size=128`) vs `mp_31`/`mp_32` (S5000/PH1, `warp_size=32`, TME, SQMMA, native FP8) + 64-bit indexing guards (`>2^31` safe) + dynamic `load_custom_ops` plugin path |
+| **Compiler & Graphs** | Slow TorchDynamo/Inductor cold starts, regalloc crashes, graph-tree reset leaks | Unified two-stage `backend="musa"`: **Stax Gen-3** (lazy FlagTree/Triton-MUSA `mtgpu` + optional TileLang-MUSA, zero eager `torch`/`triton` imports) + **multi-shape `MUSAGraph` cache** with shared private `MemPool` (`tp.accelerator.Graph()`) |
+| **Memory & Distributed** | Dynamic-shape fragmentation, VMM/IPC quirks, blocking comm syncs | CachingAllocator + MUSA VMM `expandable_segments` + refcounted graph `MemPool` + direct MTLink P2P + dedicated high-priority stream & pooled-event async `MCCL` |
+| **Mega Ecosystem** | Requires `torchada` shims and forked `MT-MegatronLM`/`vllm_musa` | Native `MUSAProvider` (`megaInfer`) and unified `tp.accelerator` / `tp.musa` parity for `megaTrain`, `megaInfer`, and `megaRL` |
+
+## Supported Hardware Architectures
+
+Legacy `mp_10` / desktop S80 workarounds have been intentionally retired so the
+runtime and kernels optimize cleanly for datacenter MUSA architectures:
+
+| GPU Family | Arch Code | `warp_size` | BF16 / TF32 | Native FP8 (`e4m3`/`e5m2`) | TME / SQMMA | VMM `expandable_segments` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **MTT S4000** | `mp_22` (`22`) | `128` | Yes | Software / emulated | No | Yes |
+| **MTT S5000 (PH1)** | `mp_31` (`31`) | `32` | Yes | **Native** (fp32 acc) | **Yes** | Yes |
+| **MTT PH1S** | `mp_32` (`32`) | `32` | Yes | **Native** (fp32 acc) | **Yes** | Yes |
+
+Query live hardware capabilities at runtime via `tp.musa.get_arch_capabilities(0)` or
+`tp.musa.get_device_capability(0)`.
+
+## Build Acceleration ("磨刀") & Installation
+
+### Requirements
+
+- TensorPlay (`>= 1.5.0a0`), MUSA SDK (`>= 5.2`, under `MUSA_HOME`, default
+  `/usr/local/musa`), `mcc`, CMake `>= 3.23`, Ninja, and a C++20 compiler
+  (`g++` or `clang++`).
+- Optional build accelerators: `ccache` and a fast linker (`mold` > `lld` >
+  `gold`).
+
+### Fast CMake Presets
 
 ```bash
-pip install tensorplay
-pip install .
+# 1. Real MUSA hardware fast incremental dev builds (single arch, -O1, ccache + fast linker)
+cmake --preset musa-dev-mp31 && cmake --build --preset musa-dev-mp31   # MTT S5000 (mp_31)
+cmake --preset musa-dev-mp22 && cmake --build --preset musa-dev-mp22   # MTT S4000 (mp_22)
+
+# 2. Multi-arch compressed release fatbin (mp_22;mp_31 + --offload-compress + unity build)
+cmake --preset musa-release && cmake --build --preset musa-release
 ```
 
-Native C++ and `.mu` device kernels compile against the installed SDK on first
-import and are cached under `~/.cache/tensorplay_extensions`.
-`TP_MUSA_ARCH_LIST` (e.g. `22` for MTT S4000, `22;31` for two cards),
-`MAX_JOBS`, and `TP_MUSA_MCC` tune the build.
+### Python Editable / Wheel Install
 
-## Capabilities
+```bash
+# Editable install (fast scikit-build-core redirect; honors MAX_JOBS)
+pip install --no-build-isolation -e .
 
-- **Runtime, Streams & Events**: full device properties & compute capability
-  queries (`get_device_properties`, `get_device_capability`, `is_bf16_supported`),
-  multi-stream & event API (`Stream`, `Event`, `stream()`, `wait_event`,
-  `wait_stream`, `elapsed_time`, `record_stream`), P2P copies, and TF32 control
-  (`allow_tf32` / `set_allow_tf32`).
-- **Memory, VMM & Graphs**: split/coalesce `CachingAllocator` with
-  **MUSA VMM `expandable_segments`** (`TP_MUSA_ALLOC_CONF=expandable_segments:True`
-  or `set_allocator_settings(expandable_segments=True)`), `memory_stats`,
-  `memory_snapshot`, `memory_summary`, `set_per_process_memory_fraction`,
-  page-locked host memory (`pin_memory`, `is_pinned`, async H2D/D2H transfers),
-  and multi-instance `MUSAGraph` with shared memory pools (`graph()`,
-  `graph_pool_handle()`, `make_graphed_callables`).
-- **STAX Auto-Fusion Compiler (`tensorplay.compile`)**:
-  - `backend="musa_stax"` (alias `"musa"`): FX-graph GEMM+activation epilogue
-    fusion (`linear/addmm + gelu/relu` → single-kernel muBLASLt) and maximal
-    pointwise DAG auto-fusion JIT-compiled via `mcc` into 128-bit `float4`
-    vectorized `.mu` kernels (disk & memory cached).
-  - `backend="musa_stax_graphs"` & `backend="musagraphs"`: combines auto-fusion
-    with shape-keyed `MUSAGraph` capture & replay.
-- **Compute, LLM & Sparse Kernels**:
-  - **BLAS / muBLASLt**: FP16, BF16, TF32, FP32, FP64, Complex64/128 GEMM;
-    single-launch N-D strided-batched & broadcast `matmul`; 3D/N-D `linear`
-    with fused muBLASLt `BIAS` / `RELU_BIAS` / `GELU_BIAS` epilogues
-    (`_addmm_activation`); native muBLASLt FP8 scaled GEMM (`_scaled_mm`);
-    MoE `grouped_mm` / `_grouped_mm` / `_scaled_grouped_mm`; `addmm`, `baddbmm`,
-    `mv`, `dot`, `outer`.
-  - **LLM & Attention**: muDNN FlashAttention `scaled_dot_product_attention`
-    forward & backward (FP16/BF16 + GQA), **variable-length FlashAttention**
-    (`tensorplay_musa.ops.flash_attn_varlen` fwd/bwd), fused `rms_norm` fwd/bwd,
-    `rotary_embedding` (RoPE), and fused SwiGLU (`silu_mul`, `silu_and_mul`).
-  - **NN, NHWC Conv, Normalization & Selection**: muDNN convolutions with
-    heuristic algorithm cache and **native `NHWC` / `NDHWC` channels-last**
-    forward & backward, fused single-pass `layer_norm` fwd/bwd, BF16/FP16/FP32
-    pooling, `embedding`, `dropout`, `cross_entropy`/`nll_loss`, `upsample`,
-    CUB radix `sort`/`argsort`, `topk`, `cumsum`/`cumprod`, `nonzero`, `unique`,
-    32×33 tiled 2D transpose, exact `int64`/bool reductions, arbitrary-dim
-    `softmax`/`log_softmax`, and Philox4x32-10 device RNG.
-  - **Spectral, Linalg, Sparse & Quantization**: Complex64/128 ops, cached
-    `muFFT` 1D/2D/ND C2C/R2C/C2R + backward, `muSOLVER` `cholesky`, `lu_factor`,
-    `lu_solve`, `solve`, `solve_triangular`, `inv`, `det`/`slogdet`, `qr`,
-    `svd`, `eigh`, `muSPARSE` CSR SpMM (`tensorplay_musa.ops.csr_spmm`), plus
-    FP8 (`float8_e4m3fn` / `float8_e5m2`) & INT8 quantization.
-- **Training & AMP**: `tensorplay_musa.amp` (`autocast`, `GradScaler`),
-  zero-sync 128-bit `float4` vectorized multi-tensor `_fused_adam_` /
-  `_fused_adamw_` (100% `MUSAGraph`-capturable, including `tensor_lr`) and
-  `_foreach_*` optimizers.
-- **Distributed (`mccl`)**: `dist.init_process_group("mccl")` with a dedicated
-  high-priority communication stream, event handoff, BF16/FP16/FP32/FP64/Int8/Int64
-  collectives (`all_reduce`, `broadcast`, `reduce`, `all_gather`,
-  `reduce_scatter`, `all_to_all`, `send`/`recv`, `barrier`), `async_op=True`,
-  and `coalescing_manager()`.
-- **Extensions & Migration**: `tensorplay_musa.utils.cpp_extension`
-  (`MUSAExtension` + `BuildExtension` for `setup.py`, `load` / `load_inline`
-  for JIT of `.mu` / `.cpp` sources, `load_custom_ops` for pre-built
-  libraries, `resolve_symbol` for global lookup), plus
-  `tensorplay_musa.migrate.transfer_to_musa`.
+# Build wheel
+pip wheel --no-build-isolation --no-deps .
+```
 
-Any op or dtype not covered natively falls back automatically to TensorPlay's
-host implementation.
+### Build & Porting Tooling (`tools/`)
 
-## Custom operators
+- `tools/musify/musify.py` + `cmake/MusifyStage.cmake`: deterministic, token-aware
+  CUDA-to-MUSA incremental stager (`--incremental`, `--check-determinism`) that
+  preserves mtimes of unchanged files so Ninja/`ccache` stay 100% hot, with
+  native-first override in `tensorplay_musa/kernels/`.
+- `tools/check_depfiles.py`: audits Ninja depfiles to ensure **0 frozen objects**.
+- `tools/check_symbol_contract.py`: verifies every C `extern "C"` export in
+  `csrc/` matches Python `ctypes` bindings and `MusaKernels.h` `.mu` launchers.
+- `tools/bench_build.py`: 6-point build timer (cold, warm no-op, 1-file edit,
+  ccache hit rate).
+- `tools/musa_env.sh` & `tools/musa_sync.sh`: standardized `CCACHE_*`/`MAX_JOBS`
+  environment and mtime-preserving SSH rsync for remote MTT servers.
 
-`tensorplay_musa.library` is the Python declaration layer: it wraps
-`tensorplay.library` (`custom_op`, `register_kernel`, `register_fake`,
-`register_autograd`, `register_vmap`, `register_autocast`) and canonicalises
-`"musa"`, `"privateuseone"` and `"PrivateUse1"` to one slot. A portable body
-and a MUSA kernel can coexist on the same operator:
+## Quick Start: Compiler, Graphs, Auditing & Distributed
+
+### Two-Stage Hybrid Compiler (`backend="musa"`)
+
+`tp.compile(fn, backend="musa")` pairs **Stage 1: Stax Gen-3** (lazy
+FlagTree/Triton-MUSA `mtgpu` + optional TileLang-MUSA, zero eager `torch`/
+`triton` imports) with **Stage 2: Multi-Shape `MUSAGraph` Cache** sharing a
+private `MemPool`:
 
 ```python
-import tensorplay as tp
-from tensorplay_musa import library
+def block(x, w1, w2):
+    return (tp.nn.functional.silu(x @ w1) @ w2) + x
 
-@library.custom_op("acme::scaled_relu", mutates_args=())
-def scaled_relu(x: tp.Tensor, scale: float) -> tp.Tensor:
-    return (x * scale).relu()
-
-@library.register_kernel("acme::scaled_relu")   # defaults to the MUSA slot
-def _scaled_relu_musa(x, scale):
-    return (x * scale).relu()
-
-@library.register_fake("acme::scaled_relu")
-def _scaled_relu_meta(x, scale):
-    return x.new_empty(x.shape)
+compiled = tp.compile(block, backend="musa", mode="reduce-overhead")
+out = compiled(x, w1, w2)
 ```
 
-**JIT**: `load_inline` imports the result as a Python module by default; pass
-`is_python_module=False` for a plain ctypes handle. Objects are cached per
-source text and rebuilt only when the source, a header named by its depfile,
-the flags, the compiler or `libp10` changed.
+| Mode | Stage 1 (Stax Gen-3) | Stage 2 (`MUSAGraph`) | Use Case |
+| :--- | :---: | :---: | :--- |
+| `"default"` | On | On | Balanced fusion + multi-shape graph capture |
+| `"reduce-overhead"` | On | On | Lowest steady-state replay latency |
+| `"max-autotune"` | On + autotune | On | Peak kernel throughput |
+| `"max-autotune-no-musagraph"` | On + autotune | Off | Dynamic control flow without graph capture |
+| `"eager-graph"` | Off (native MUSA ops) | On | Zero-Triton fast path with graph replay |
 
-**AOT**: `MUSAExtension` + `BuildExtension` drive `setup.py`. `.mu` / `.cu`
-sources go through `mcc`, `.cpp` through the host compiler; adding the literal
-`"force_mcc"` to the `cxx` flags moves a `.cpp` that mentions `half` to
-`mcc -x musa`. `dlink=True` runs `mcc -dlink` for cross-translation-unit device
-symbols.
+### Native `MUSAGraph` & `tp.accelerator.Graph`
 
-**Pre-built libraries**: `tensorplay_musa.load_custom_ops(path)` opens a
-shared library with `RTLD_GLOBAL`, so its static `TENSORPLAY_LIBRARY_IMPL`
-registrations take effect; `tensorplay_musa.resolve_symbol` resolves entry
-points through the global scope. `TP_MUSA_CUSTOM_OPS` (colon-separated) is
-loaded with the backend.
+```python
+g = tp.musa.MUSAGraph()          # also exposed as tp.musa.Graph / tp.accelerator.Graph()
+s = tp.musa.Stream()
+with tp.musa.graph(g, stream=s):
+    static_y = (static_x @ w).silu()
 
-## Performance
-
-Measured on an **MTT S4000** (`arch 2.2`, 56 MPs) with `benchmarks/bench_ops.py`
-(warmed up and drained per batch so numbers reflect real device execution time):
-
-| Case | Latency | Throughput |
-| --- | ---: | ---: |
-| `matmul` 4096³ bf16 | 1.783 ms | **77.07 TFLOP/s** |
-| `matmul` 4096³ fp16 | 1.799 ms | **76.38 TFLOP/s** |
-| `linear` 8×512×4096 fp16 + bias (muBLASLt) | 2.631 ms | **52.23 TFLOP/s** |
-| `addmm + gelu` 4096³ fp16 (muBLASLt epilogue) | 2.637 ms | **52.12 TFLOP/s** |
-| `matmul` 4096³ fp32 (TF32) | 4.143 ms | **33.17 TFLOP/s** |
-| `matmul` 4096³ fp32 (strict) | 9.173 ms | **14.98 TFLOP/s** |
-| FlashAttention SDPA 4×16×1024×64 fp16 | 0.359 ms | **23.91 TFLOP/s** |
-| FlashAttention SDPA 4×16×1024×64 bf16 | 0.363 ms | **23.67 TFLOP/s** |
-| `conv2d` 8×64×56² fp16 | 0.158 ms | **11.72 TFLOP/s** |
-| `conv2d` 8×64×56² fp32 | 0.181 ms | **10.25 TFLOP/s** |
-| 7-op pointwise DAG (`musa_stax` fused, 4M fp32) | 0.100 ms | **505.1 GB/s** (**22.1×** vs eager) |
-| `transpose` 4096×4096 fp32 (32×33 tiled) | 0.324 ms | **413.8 GB/s** |
-| `sum` 16M fp32 | 0.199 ms | **336.6 GB/s** |
-| `rfft` 1024×4096 fp32 (muFFT) | 0.112 ms | **300.5 GB/s** |
-| `fused_adamw` 4M fp32 (zero-sync `float4`) | 0.407 ms | **288.7 GB/s** |
-| `softmax` 16M fp32 | 0.528 ms | **254.1 GB/s** |
-| `rms_norm` 4096×4096 fp16 (fused) | 0.288 ms | **232.7 GB/s** |
-| `layer_norm` 4096×4096 fp16 (fused) | 0.433 ms | **155.1 GB/s** |
-
-Contiguous unary and scalar-affine kernels use 128-bit (`float32`) and 32-bit
-(`float16`) vectorized loads/stores (reaching 428 GB/s in `float32` and 330 GB/s
-in `float16`).
-
-## Profiling
-
-`tensorplay.profiler` reports per-operation device time via MUSA events and
-joins kernel records to the operator that launched them.
-
-## Development
-
-```bash
-pip install pytest
-TP_MUSA_ARCH_LIST=22 pytest tests
+static_x.copy_(new_x)
+g.replay()
+tp.musa.synchronize()
 ```
 
-All 445 tests (`test_musa.py`, `test_musa_distributed.py`, and
-`test_musa_production.py`) pass on MTT S4000 hardware.
+### Zero-Host-Fallback Auditing & Precision Controls
+
+```python
+# Audit or strictly forbid unexpected CPU fallbacks
+with tensorplay_musa.count_host_fallbacks() as fb:
+    y = model(x)
+assert sum(fb.values()) == 0
+
+with tensorplay_musa.forbid_host_fallbacks():  # or TP_MUSA_FORBID_HOST_FALLBACK=1
+    y = model(x)
+
+# Precision & SDPA backend toggles (wired directly to C++ muBLAS / muDNN)
+tp.backends.musa.matmul.allow_tf32 = True
+tp.backends.musa.mudnn.allow_tf32 = True
+tp.backends.musa.enable_flash_sdp(True)
+```
+
+### Async Distributed (`mccl`)
+
+```python
+import tensorplay.distributed as dist
+
+dist.init_process_group("mccl")
+work = dist.all_reduce(grad, async_op=True)
+# ... overlapped compute on default stream ...
+work.wait()  # stream_wait_event only — zero device-wide sync
+```
+
+## Verification & Hardware Acceptance
+
+1. **Static & Contract Gate (no GPU required, `<2s`)**:
+   ```bash
+   ruff check .
+   python tools/check_symbol_contract.py
+   pytest tests/offline
+   ```
+   Verifies lint, C `extern "C"` ↔ Python `ctypes` ↔ `.mu` kernel contract
+   parity, `musify` determinism & token safety, packaging/entry points, compiler
+   settings/skip analysis, and zero eager `torch`/`triton` imports.
+2. **Hardware Build & Acceptance Gate (MUSA SDK + MTT S4000 / S5000)**:
+   - Real `mcc` compilation (`cmake --preset musa-dev-mp31` / `musa-dev-mp22` /
+     `musa-release`, `mcc -dlink`, `--offload-compress`,
+     `python tools/check_depfiles.py build/<preset>` = 0 frozen objects,
+     `python tools/bench_build.py`).
+   - Full numerical & runtime suite: `pytest -m musa_hw tests/hardware`.
+   - Real multi-stream overlap, VMM physical page granularity, `MUSAGraph`
+     capture/replay, MTLink P2P, and multi-rank `MCCL` collectives.
+   - Head-to-head benchmark vs `torch_musa`:
+     ```bash
+     python benchmarks/bench_musa_vs_torch_musa.py --iters 30 --md results.md --json results.json
+     ```
+
+## Known Upstream `tensorplay-main` Integration Notes
+
+The following minor items live in `tensorplay-main` (tracked separately from this
+out-of-tree backend) and are handled cleanly by `tensorplay-musa` today:
+
+1. **Optimizer foreach/capturable allowlist**: `tensorplay-main` currently
+   hardcodes `["cuda"]` in `tensorplay/utils/_foreach_utils.py` and
+   `tensorplay/optim/optimizer.py`; `tensorplay-musa` applies a lightweight
+   opt-in registration patch on load until upstream exposes a generic hook.
+2. **Stax static `mthreads-s4000` target entry**: `tensorplay-main`'s static
+   `target_registry.py` maps S4000 to `mp_31`; `tensorplay_musa.compiler.stax_musa`
+   overrides it with live `TargetSpec` resolution (`mp_22` `warp_size=128` vs
+   `mp_31`/`mp_32` `warp_size=32` + TME/SQMMA).
+3. **Activation checkpointing autocast**: `tensorplay/utils/checkpoint.py`
+   currently checks `"privateuse1"` instead of the renamed `"musa"` device name.
+4. **MUPTI activity hooks**: `TP_DeviceTimerVTable` is StableABI v1.0, while
+   kernel-level `DeviceActivityHooks` still uses the C++ `p10/include/Profiler.h`
+   hook until promoted to StableABI.
 
 ## License
 
-[Apache License 2.0](LICENSE).  Moore Threads and MUSA are trademarks of Moore
-Threads Technology Co., Ltd.; this project is not affiliated with or endorsed
-by Moore Threads.
-
-[Adding a device backend]: https://github.com/bluemoon-o2/TensorPlay/blob/main/docs/source/notes/backends.md
+[Apache License 2.0](LICENSE). Moore Threads and MUSA are trademarks of Moore
+Threads Technology Co., Ltd.; this project is neither affiliated with nor
+endorsed by Moore Threads.

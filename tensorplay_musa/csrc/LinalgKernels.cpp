@@ -20,7 +20,6 @@
 
 #include <musolverDn.h>
 
-#include "CpuFallback.h"
 #include "Dispatcher.h"
 #include "MusaBlas.h"
 #include "MusaKernels.h"
@@ -105,7 +104,7 @@ Tensor from_col_major(const Tensor& cm) {
 
 std::tuple<Tensor, Tensor> cholesky_ex_kernel(const Tensor& A, bool upper, bool check_errors) {
     if (!linalg_real_ok(A.dtype()) || A.dim() < 2 || A.size(-1) != A.size(-2)) {
-        return cpu_fallback::Kernel<"linalg_cholesky_ex", sig::linalg_cholesky_ex>::call(
+        return audited_host_fallback<"linalg_cholesky_ex", sig::linalg_cholesky_ex>(
             A, upper, check_errors);
     }
     const int index = index_of(A.device());
@@ -202,7 +201,7 @@ Tensor cholesky_kernel(const Tensor& A, bool upper) {
 std::tuple<Tensor, Tensor, Tensor> lu_factor_ex_kernel(const Tensor& A, bool pivot,
                                                        bool check_errors) {
     if (!pivot || !linalg_real_ok(A.dtype()) || A.dim() < 2) {
-        return cpu_fallback::Kernel<"linalg_lu_factor_ex", sig::linalg_lu_factor_ex>::call(
+        return audited_host_fallback<"linalg_lu_factor_ex", sig::linalg_lu_factor_ex>(
             A, pivot, check_errors);
     }
     const int index = index_of(A.device());
@@ -280,7 +279,7 @@ Tensor lu_solve_kernel(const Tensor& LU, const Tensor& pivots, const Tensor& B, 
                        bool adjoint) {
     if (!linalg_real_ok(LU.dtype()) || LU.dtype() != B.dtype() || LU.dim() < 2 || B.dim() < 2 ||
         LU.size(-1) != LU.size(-2)) {
-        return cpu_fallback::Kernel<"linalg_lu_solve", sig::linalg_lu_solve>::call(
+        return audited_host_fallback<"linalg_lu_solve", sig::linalg_lu_solve>(
             LU, pivots, B, left, adjoint);
     }
     if (!left) {
@@ -293,7 +292,7 @@ Tensor lu_solve_kernel(const Tensor& LU, const Tensor& pivots, const Tensor& B, 
     const int64_t n = LU.size(-1);
     const int64_t nrhs = B.size(-1);
     if (B.size(-2) != n || batch_dims(LU) != batch_dims(B)) {
-        return cpu_fallback::Kernel<"linalg_lu_solve", sig::linalg_lu_solve>::call(
+        return audited_host_fallback<"linalg_lu_solve", sig::linalg_lu_solve>(
             LU, pivots, B, left, adjoint);
     }
     const int64_t batches = batch_count_of(LU);
@@ -349,13 +348,13 @@ std::tuple<Tensor, Tensor> solve_ex_kernel(const Tensor& A, const Tensor& B, boo
                                            bool check_errors) {
     if (!linalg_real_ok(A.dtype()) || A.dtype() != B.dtype() || A.dim() < 2 ||
         A.size(-1) != A.size(-2)) {
-        return cpu_fallback::Kernel<"linalg_solve_ex", sig::linalg_solve_ex>::call(
+        return audited_host_fallback<"linalg_solve_ex", sig::linalg_solve_ex>(
             A, B, left, check_errors);
     }
     const bool b_is_vec = (B.dim() == A.dim() - 1);
     Tensor b_mat = b_is_vec ? B.unsqueeze(-1) : B;
     if (batch_dims(A) != batch_dims(b_mat)) {
-        return cpu_fallback::Kernel<"linalg_solve_ex", sig::linalg_solve_ex>::call(
+        return audited_host_fallback<"linalg_solve_ex", sig::linalg_solve_ex>(
             A, B, left, check_errors);
     }
     auto [lu, piv, info] = lu_factor_ex_kernel(A, true, check_errors);
@@ -370,7 +369,7 @@ Tensor solve_kernel(const Tensor& A, const Tensor& B, bool left) {
 
 std::tuple<Tensor, Tensor> inv_ex_kernel(const Tensor& A, bool check_errors) {
     if (!linalg_real_ok(A.dtype()) || A.dim() < 2 || A.size(-1) != A.size(-2)) {
-        return cpu_fallback::Kernel<"linalg_inv_ex", sig::linalg_inv_ex>::call(A, check_errors);
+        return audited_host_fallback<"linalg_inv_ex", sig::linalg_inv_ex>(A, check_errors);
     }
     const int index = index_of(A.device());
     const int64_t n = A.size(-1);
@@ -389,7 +388,7 @@ Tensor inv_kernel(const Tensor& A) { return std::get<0>(inv_ex_kernel(A, true));
 
 std::tuple<Tensor, Tensor> slogdet_kernel(const Tensor& A) {
     if (!linalg_real_ok(A.dtype()) || A.dim() < 2 || A.size(-1) != A.size(-2)) {
-        return cpu_fallback::Kernel<"linalg_slogdet", sig::linalg_slogdet>::call(A);
+        return audited_host_fallback<"linalg_slogdet", sig::linalg_slogdet>(A);
     }
     const int index = index_of(A.device());
     const int64_t n = A.size(-1);
@@ -443,7 +442,7 @@ std::tuple<Tensor, Tensor> slogdet_kernel(const Tensor& A) {
 
 Tensor det_kernel(const Tensor& A) {
     if (!linalg_real_ok(A.dtype()) || A.dim() < 2 || A.size(-1) != A.size(-2)) {
-        return cpu_fallback::Kernel<"linalg_det", sig::linalg_det>::call(A);
+        return audited_host_fallback<"linalg_det", sig::linalg_det>(A);
     }
     auto [sign, logabs] = slogdet_kernel(A);
     return sign.mul(logabs.exp());
@@ -457,7 +456,7 @@ Tensor solve_triangular_kernel(const Tensor& A, const Tensor& B, bool upper, boo
                                bool unitriangular) {
     if (!linalg_real_ok(A.dtype()) || A.dtype() != B.dtype() || A.dim() < 2 || B.dim() < 2 ||
         A.size(-1) != A.size(-2) || batch_dims(A) != batch_dims(B)) {
-        return cpu_fallback::Kernel<"linalg_solve_triangular", sig::linalg_solve_triangular>::call(
+        return audited_host_fallback<"linalg_solve_triangular", sig::linalg_solve_triangular>(
             A, B, upper, left, unitriangular);
     }
     const int index = index_of(A.device());
@@ -504,7 +503,7 @@ Tensor solve_triangular_kernel(const Tensor& A, const Tensor& B, bool upper, boo
 std::tuple<Tensor, Tensor> qr_kernel(const Tensor& A, const std::string& mode) {
     if (!linalg_real_ok(A.dtype()) || A.dim() < 2 ||
         (mode != "reduced" && mode != "complete" && mode != "r")) {
-        return cpu_fallback::Kernel<"linalg_qr", sig::linalg_qr>::call(A, mode);
+        return audited_host_fallback<"linalg_qr", sig::linalg_qr>(A, mode);
     }
     const int index = index_of(A.device());
     const int64_t m = A.size(-2), n = A.size(-1), k = std::min(m, n);
@@ -633,7 +632,7 @@ std::tuple<Tensor, Tensor, Tensor> svd_kernel(const Tensor& A, bool full_matrice
                                               const std::optional<std::string>& driver) {
     (void)driver;
     if (!linalg_real_ok(A.dtype()) || A.dim() < 2) {
-        return cpu_fallback::Kernel<"linalg_svd", sig::linalg_svd>::call(A, full_matrices, driver);
+        return audited_host_fallback<"linalg_svd", sig::linalg_svd>(A, full_matrices, driver);
     }
     const int64_t m = A.size(-2), n = A.size(-1);
     // muSOLVER gesvd requires m >= n; for wide matrices (m < n), run on A^T!
@@ -729,9 +728,9 @@ Tensor svdvals_kernel(const Tensor& A, const std::optional<std::string>& driver)
 std::tuple<Tensor, Tensor> eigh_impl(const Tensor& A, const std::string& UPLO, bool vectors) {
     if (!linalg_real_ok(A.dtype()) || A.dim() < 2 || A.size(-1) != A.size(-2)) {
         if (vectors) {
-            return cpu_fallback::Kernel<"linalg_eigh", sig::linalg_eigh>::call(A, UPLO);
+            return audited_host_fallback<"linalg_eigh", sig::linalg_eigh>(A, UPLO);
         }
-        return {cpu_fallback::Kernel<"linalg_eigvalsh", sig::linalg_eigvalsh>::call(A, UPLO),
+        return {audited_host_fallback<"linalg_eigvalsh", sig::linalg_eigvalsh>(A, UPLO),
                 Tensor()};
     }
     const int index = index_of(A.device());

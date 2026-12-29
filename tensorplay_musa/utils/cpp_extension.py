@@ -1,21 +1,15 @@
 """Custom C++ and MUSA (``.mu``) extensions for TensorPlay on MUSA.
 
-Three entry points, matching what a CUDA-derived toolchain is expected to
-offer:
+Three entry points, sharing the exact build-acceleration stack with CMake:
 
 * :class:`MUSAExtension` + :class:`BuildExtension` -- ``setup.py`` builds.
-  ``.mu``/``.cu`` translation units go through ``mcc``, ``.cpp`` through the
-  host compiler, ``force_mcc`` moves a ``.cpp`` that mentions ``half`` to
-  ``mcc``, and ``dlink`` runs the ``mcc -dlink`` device-link step.
-* :func:`load` / :func:`load_inline` -- JIT builds, one object per source,
-  rebuilt only when the source, a header from its depfile, the flags, the
-  compiler or the TensorPlay runtime changed.
-* :func:`load_custom_ops` -- register a pre-built shared library at runtime,
-  the TensorPlay counterpart of the NPU backend's ``load_custom_ops``.
-
-Every object is compiled into a temporary file and renamed, so concurrent
-loaders never observe a half-written object.  A failed compile never
-invalidates a previously good object.
+* :func:`load` / :func:`load_inline` -- JIT builds with per-object depfile
+  caching, automatic ``ccache`` (host C++ and ``mcc``), fast ELF linker
+  (``mold`` > ``ld.lld --threads=32`` > ``ld.gold``), compiler-aware PCH
+  (Clang lazy AST PCH ON by default, GCC monolithic ``.gch`` OFF), ``-pipe``,
+  and ``TP_MUSA_FAST_BUILD=1`` (``-O1``).
+* :func:`load_custom_ops` -- runtime registration of pre-built operator
+  libraries (e.g. ``MATE`` / ``MUTLASS`` / custom ``.so`` plugins).
 """
 
 from __future__ import annotations
@@ -24,6 +18,8 @@ import ctypes
 import hashlib
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -35,9 +31,9 @@ from dataclasses import dataclass, field
 
 from .. import _build
 
-try:  # setup.py builds have setuptools; a runtime-only install may not.
+try:
     from setuptools.command.build_ext import build_ext as _build_ext_base
-except ImportError:  # pragma: no cover - exercised only without setuptools
+except ImportError:  # pragma: no cover
     _build_ext_base = object
 
 __all__ = [
@@ -58,14 +54,88 @@ _LOCK = threading.RLock()
 
 
 # ---------------------------------------------------------------------------
-# Toolchain
+# Build-acceleration helpers (ccache, fast linker, compiler-aware PCH)
 # ---------------------------------------------------------------------------
+
+
+def _env_disabled(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("0", "false", "no", "off")
+
+
+def _env_enabled(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _wrap_ccache(compiler: tuple[str, ...]) -> tuple[str, ...]:
+    if _env_disabled("TP_MUSA_USE_CCACHE") or _env_enabled("TP_MUSA_NO_CCACHE"):
+        return compiler
+    if len(compiler) == 1 and os.path.basename(compiler[0]) != "ccache":
+        ccache = shutil.which("ccache")
+        if ccache:
+            return (ccache, compiler[0])
+    return compiler
+
+
+def _raw_compiler(cmd: Sequence[str]) -> str:
+    if len(cmd) >= 2 and os.path.basename(cmd[0]) == "ccache":
+        return cmd[1]
+    return cmd[-1]
+
+
+def _host_compiler_cmd() -> tuple[str, ...]:
+    raw = os.environ.get("CXX", "").strip()
+    if not raw:
+        raw = _build._host_compiler()
+    parts = tuple(shlex.split(raw))
+    if not parts:
+        raise RuntimeError("no C++ compiler found (set CXX or install g++/clang++)")
+    return _wrap_ccache(parts)
+
+
+def _device_compiler_cmd() -> tuple[str, ...]:
+    return _wrap_ccache((_build.mcc(),))
+
+
+def _should_use_pch(host_cmd: Sequence[str]) -> bool:
+    raw = os.environ.get("TP_MUSA_USE_PCH", "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return "clang" in os.path.basename(_raw_compiler(host_cmd)).lower()
+
+
+def _fast_linker_flags() -> list[str]:
+    if _env_disabled("TP_MUSA_FAST_LINKER") or _env_enabled("TP_MUSA_NO_FAST_LINKER"):
+        return []
+    mold = shutil.which("mold")
+    if mold:
+        return [f"-B{os.path.dirname(mold)}", "-fuse-ld=mold"]
+    lld = shutil.which("ld.lld")
+    if lld is None and os.path.isfile("/usr/local/llvm-install/bin/ld.lld"):
+        lld = "/usr/local/llvm-install/bin/ld.lld"
+    if lld:
+        return [f"-B{os.path.dirname(lld)}", "-fuse-ld=lld", "-Wl,--threads=32"]
+    gold = shutil.which("ld.gold")
+    if gold:
+        return ["-fuse-ld=gold", "-Wl,--threads"]
+    return []
+
+
+def _ccache_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.setdefault("CCACHE_COMPILERCHECK", "content")
+    env.setdefault("CCACHE_SLOPPINESS", "pch_defines,time_macros,include_file_mtime")
+    env.setdefault("CCACHE_NOHASHDIR", "1")
+    env.setdefault("CCACHE_COMPRESS", "1")
+    env.setdefault("CCACHE_COMPRESSLEVEL", "1")
+    return env
 
 
 @dataclass(frozen=True)
 class _Toolchain:
-    host: str
-    device: str
+    host: tuple[str, ...]
+    device: tuple[str, ...]
     host_flags: tuple[str, ...]
     device_flags: tuple[str, ...]
     library_dirs: tuple[str, ...]
@@ -76,7 +146,8 @@ class _Toolchain:
         for library in extra_libraries:
             if library not in libraries:
                 libraries.append(library)
-        flags = [f"-L{path}" for path in self.library_dirs]
+        flags: list[str] = list(_fast_linker_flags())
+        flags.extend(f"-L{path}" for path in self.library_dirs)
         flags.append("-Wl,--disable-new-dtags")
         flags.extend(f"-Wl,-rpath,{path}" for path in self.library_dirs)
         flags.append("-Wl,-rpath,$ORIGIN")
@@ -85,7 +156,6 @@ class _Toolchain:
 
 
 def _runtime_stamp() -> list[list[object]]:
-    """Identity of ``libp10``: a rebuilt runtime invalidates every object."""
     stamp: list[list[object]] = []
     for path in _build.library_dirs():
         candidate = os.path.join(path, "libp10.so")
@@ -98,13 +168,15 @@ def _runtime_stamp() -> list[list[object]]:
 def _toolchain(extra_include_paths: Sequence[str] = ()) -> _Toolchain:
     _build.require_toolchain()
     includes = [f"-I{path}" for path in _build.include_dirs(extra_include_paths)]
+    host_opt = "-O1" if _env_enabled("TP_MUSA_FAST_BUILD") else "-O3"
     return _Toolchain(
-        host=_build._host_compiler(),
-        device=_build.mcc(),
+        host=_host_compiler_cmd(),
+        device=_device_compiler_cmd(),
         host_flags=(
             "-std=c++20",
-            "-O2",
+            host_opt,
             "-fPIC",
+            "-pipe",
             "-pthread",
             "-DTP_MUSA=1",
             f"-DMARCH_TYPE={_build.march_type()}",
@@ -114,7 +186,9 @@ def _toolchain(extra_include_paths: Sequence[str] = ()) -> _Toolchain:
             "-std=c++20",
             "-O3",
             "-fPIC",
+            "-g0",
             "-DTP_MUSA=1",
+            f"-DMARCH_TYPE={_build.march_type()}",
             *_build.arch_flags(),
             *includes,
         ),
@@ -124,7 +198,7 @@ def _toolchain(extra_include_paths: Sequence[str] = ()) -> _Toolchain:
 
 
 # ---------------------------------------------------------------------------
-# Compile units
+# Compile units & PCH
 # ---------------------------------------------------------------------------
 
 
@@ -133,9 +207,10 @@ class _Unit:
     source: str
     object: str
     language: str
-    compiler: str
+    compiler: tuple[str, ...]
     flags: list[str] = field(default_factory=list)
     key: str = ""
+    extra_deps: tuple[str, ...] = ()
 
 
 def _is_device_source(path: str) -> bool:
@@ -147,6 +222,7 @@ def _run(command: Sequence[str], name: str, verbose: bool) -> None:
         print(" ".join(command), file=sys.stderr)
     proc = subprocess.run(
         list(command),
+        env=_ccache_env(),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -161,7 +237,6 @@ def _run(command: Sequence[str], name: str, verbose: bool) -> None:
 
 
 def _parse_depfile(text: str) -> list[str]:
-    """Dependencies from a make-format depfile, honouring escaped spaces."""
     text = text.replace("\\\r\n", "").replace("\\\n", "")
     escaped = False
     for index, character in enumerate(text):
@@ -193,9 +268,9 @@ def _parse_depfile(text: str) -> list[str]:
     return dependencies
 
 
-def _unit_key(source: str, flags: Sequence[str], compiler: str) -> str:
+def _unit_key(source: str, flags: Sequence[str], compiler: Sequence[str]) -> str:
     digest = hashlib.sha256()
-    digest.update(compiler.encode())
+    digest.update(" ".join(compiler).encode())
     digest.update(" ".join(flags).encode())
     digest.update(repr(_runtime_stamp()).encode())
     with open(source, "rb") as handle:
@@ -217,8 +292,7 @@ def _object_is_current(unit: _Unit) -> bool:
         return False
     if meta.get("source") != unit.source or meta.get("key") != unit.key:
         return False
-    deps = meta.get("deps") or {}
-    for path, (size, mtime) in deps.items():
+    for path, (size, mtime) in (meta.get("deps") or {}).items():
         try:
             stat = os.stat(path)
         except OSError:
@@ -228,14 +302,19 @@ def _object_is_current(unit: _Unit) -> bool:
     return True
 
 
-def _depfile_dependencies(depfile: str, source: str) -> dict[str, tuple[int, int]]:
+def _depfile_dependencies(
+    depfile: str, source: str, extra_deps: Sequence[str] = ()
+) -> dict[str, tuple[int, int]]:
     paths = [source]
     if os.path.exists(depfile):
         with open(depfile, encoding="utf-8") as handle:
             for path in _parse_depfile(handle.read()):
-                if path not in paths:
+                if path not in paths and os.path.exists(path):
                     paths.append(path)
         os.unlink(depfile)
+    for extra in extra_deps:
+        if extra and extra not in paths and os.path.exists(extra):
+            paths.append(extra)
     deps: dict[str, tuple[int, int]] = {}
     for path in paths:
         try:
@@ -249,13 +328,16 @@ def _depfile_dependencies(depfile: str, source: str) -> dict[str, tuple[int, int
 def _compile_unit(unit: _Unit, name: str, verbose: bool) -> None:
     directory = os.path.dirname(unit.object)
     os.makedirs(directory, exist_ok=True)
-    fd, partial = tempfile.mkstemp(prefix=".obj_", suffix=".o", dir=directory)
+    suffix = ".gch" if unit.language == "pch" else ".o"
+    fd, partial = tempfile.mkstemp(prefix=".obj_", suffix=suffix, dir=directory)
     os.close(fd)
     depfile = partial + ".d"
     try:
+        extra = ["-x", "c++-header"] if unit.language == "pch" else []
         _run(
             [
-                unit.compiler,
+                *unit.compiler,
+                *extra,
                 *unit.flags,
                 "-MMD",
                 "-MF",
@@ -277,12 +359,61 @@ def _compile_unit(unit: _Unit, name: str, verbose: bool) -> None:
     meta = {
         "source": unit.source,
         "key": unit.key,
-        "deps": _depfile_dependencies(depfile, unit.source),
+        "deps": _depfile_dependencies(depfile, unit.source, unit.extra_deps),
     }
     meta_tmp = _meta_path(unit.object) + ".tmp"
     with open(meta_tmp, "w", encoding="utf-8") as handle:
         json.dump(meta, handle, sort_keys=True)
     os.replace(meta_tmp, _meta_path(unit.object))
+
+
+def _format_pch_include(header: str) -> str:
+    text = header.strip()
+    if (text.startswith("<") and text.endswith(">")) or (
+        text.startswith('"') and text.endswith('"')
+    ):
+        return f"#include {text}"
+    return f'#include "{text}"'
+
+
+def _prepare_pch(
+    pch_headers: Sequence[str],
+    build_directory: str,
+    toolchain: _Toolchain,
+    cxx_flags: Sequence[str],
+    name: str,
+    verbose: bool,
+) -> tuple[str, str]:
+    raw_compiler = _raw_compiler(toolchain.host)
+    flags = [*toolchain.host_flags, *cxx_flags]
+    lines = ["#ifndef TP_MUSA_PCH_H", "#define TP_MUSA_PCH_H"]
+    lines.extend(_format_pch_include(h) for h in pch_headers)
+    lines.append("#endif  // TP_MUSA_PCH_H\n")
+    content = "\n".join(lines)
+
+    digest = hashlib.sha256()
+    digest.update(raw_compiler.encode())
+    digest.update(" ".join(flags).encode())
+    digest.update(content.encode("utf-8"))
+    pch_key = digest.hexdigest()[:16]
+
+    pch_dir = os.path.join(build_directory, "pch")
+    os.makedirs(pch_dir, exist_ok=True)
+    pch_hpp = os.path.join(pch_dir, f"tp_pch_{pch_key}.hpp")
+    pch_gch = pch_hpp + ".gch"
+    _write_if_changed(pch_hpp, content)
+
+    pch_unit = _Unit(
+        source=pch_hpp,
+        object=pch_gch,
+        language="pch",
+        compiler=(raw_compiler,),
+        flags=flags,
+        key=pch_key,
+    )
+    if not _object_is_current(pch_unit):
+        _compile_unit(pch_unit, f"{name}[pch]", verbose)
+    return pch_hpp, pch_gch
 
 
 def _prepare_units(
@@ -292,10 +423,19 @@ def _prepare_units(
     cxx_flags: Sequence[str],
     mcc_flags: Sequence[str],
     force_mcc: bool,
+    *,
+    pch_hpp: str | None = None,
+    pch_gch: str | None = None,
 ) -> list[_Unit]:
     units: list[_Unit] = []
     object_dir = os.path.join(build_directory, "obj")
     seen: set[str] = set()
+    pch_flags = (
+        ["-fpch-preprocess", "-include", pch_hpp, "-Winvalid-pch"]
+        if pch_hpp is not None
+        else []
+    )
+    extra_deps = (pch_gch,) if pch_gch is not None else ()
     for source in sources:
         absolute = os.path.abspath(source)
         if not os.path.isfile(absolute):
@@ -308,18 +448,21 @@ def _prepare_units(
             language = "mcc"
             compiler = toolchain.device
             flags = [*toolchain.device_flags, *mcc_flags]
+            unit_extra: tuple[str, ...] = ()
         elif force_mcc:
             language = "mcc"
             compiler = toolchain.device
             flags = ["-x", "musa", *toolchain.device_flags, *cxx_flags]
+            unit_extra = ()
         else:
             language = "cxx"
             compiler = toolchain.host
-            flags = [*toolchain.host_flags, *cxx_flags]
+            flags = [*toolchain.host_flags, *cxx_flags, *pch_flags]
+            unit_extra = extra_deps
         key = _unit_key(absolute, flags, compiler)
         stem = os.path.splitext(os.path.basename(absolute))[0]
         obj = os.path.join(object_dir, f"{stem}_{key}.o")
-        units.append(_Unit(absolute, obj, language, compiler, flags, key))
+        units.append(_Unit(absolute, obj, language, compiler, flags, key, extra_deps=unit_extra))
     return units
 
 
@@ -350,13 +493,14 @@ def _device_link(
     device_objects = [unit.object for unit in units if unit.language == "mcc"]
     if not device_objects:
         raise RuntimeError("dlink=True but the extension has no MUSA sources")
+    raw_mcc = _raw_compiler(toolchain.device)
     key = hashlib.sha256(
         repr(
             (
                 device_objects,
                 list(dlink_flags),
                 list(dlink_libraries),
-                os.stat(toolchain.device).st_mtime_ns,
+                os.stat(raw_mcc).st_mtime_ns,
             )
         ).encode()
     ).hexdigest()[:12]
@@ -370,7 +514,7 @@ def _device_link(
     os.close(fd)
     try:
         _run(
-            [toolchain.device, "-dlink", *device_objects, "-o", partial, *flags],
+            [raw_mcc, "-dlink", *device_objects, "-o", partial, *flags],
             name,
             verbose,
         )
@@ -405,8 +549,9 @@ def _link(
     fd, partial = tempfile.mkstemp(prefix=".link_", suffix=".so", dir=directory)
     os.close(fd)
     try:
+        linker = _raw_compiler(toolchain.host)
         _run(
-            [toolchain.host, "-shared", "-pthread", *objects, *link_flags, "-o", partial],
+            [linker, "-shared", "-pthread", *objects, *link_flags, "-o", partial],
             name,
             verbose,
         )
@@ -488,7 +633,6 @@ def _load_library(path: str, name: str, is_python_module: bool):
 
 
 def include_paths() -> list[str]:
-    """Include directories needed to build C++/MUSA extensions for TensorPlay."""
     paths = _build.include_dirs()
     python_include = sysconfig.get_path("include")
     if python_include and python_include not in paths:
@@ -497,20 +641,10 @@ def include_paths() -> list[str]:
 
 
 def library_paths() -> list[str]:
-    """Library search directories for linking against MUSA and ``libp10``."""
     return _build.library_dirs()
 
 
 def MUSAExtension(name: str, sources: Sequence[str], *args, **kwargs):
-    """Create a ``setuptools.Extension`` configured for MUSA + TensorPlay.
-
-    Extra keyword arguments understood by :class:`BuildExtension`:
-
-    ``dlink``
-        Run ``mcc -dlink`` over the device objects before linking.
-    ``dlink_libraries``
-        Libraries the device-link step resolves (implies ``dlink``).
-    """
     from setuptools import Extension
 
     dlink = bool(kwargs.pop("dlink", False))
@@ -577,13 +711,6 @@ def _split_compile_args(value) -> tuple[list[str], list[str], list[str]]:
 
 
 class BuildExtension(_build_ext_base):
-    """``build_ext`` that compiles ``.mu`` sources with ``mcc``.
-
-    ``extra_compile_args`` may be a dict keyed by ``cxx`` / ``mcc`` /
-    ``mcc_dlink``.  The literal ``force_mcc`` in ``cxx`` compiles plain
-    ``.cpp`` sources with ``mcc -x musa`` (needed when they mention ``half``).
-    """
-
     def __init__(self, *args, **kwargs) -> None:
         if _build_ext_base is object:
             raise RuntimeError("BuildExtension requires setuptools")
@@ -603,9 +730,7 @@ class BuildExtension(_build_ext_base):
         )
         os.makedirs(build_directory, exist_ok=True)
 
-        cxx_flags, mcc_flags, dlink_flags = _split_compile_args(
-            extension.extra_compile_args
-        )
+        cxx_flags, mcc_flags, dlink_flags = _split_compile_args(extension.extra_compile_args)
         force_mcc = "force_mcc" in cxx_flags
         if force_mcc:
             cxx_flags = [flag for flag in cxx_flags if flag != "force_mcc"]
@@ -664,15 +789,8 @@ def load(
     is_python_module: bool = True,
     dlink: bool = False,
     dlink_libraries: Sequence[str] | None = None,
+    pch_headers: Sequence[str] | None = None,
 ):
-    """JIT-compile and load a custom C++/MUSA extension.
-
-    Objects are cached per source text, flag set, compiler identity and
-    ``libp10`` identity.  Header edits are picked up from the compiler's
-    depfile, so changing a shared header rebuilds exactly the objects that
-    include it.  Loading uses ``RTLD_GLOBAL`` so static
-    ``TENSORPLAY_LIBRARY_IMPL`` registrations take effect.
-    """
     if not name.isidentifier():
         raise ValueError(f"extension name must be an identifier, got {name!r}")
     if isinstance(sources, str):
@@ -688,7 +806,22 @@ def load(
 
     directory = build_directory or os.path.join(_build._cache_root(), f"custom_{name}")
     os.makedirs(directory, exist_ok=True)
-    units = _prepare_units(sources, directory, toolchain, cflags, musa_flags, False)
+
+    pch_hpp: str | None = None
+    pch_gch: str | None = None
+    if pch_headers and _should_use_pch(toolchain.host):
+        pch_hpp, pch_gch = _prepare_pch(pch_headers, directory, toolchain, cflags, name, verbose)
+
+    units = _prepare_units(
+        sources,
+        directory,
+        toolchain,
+        cflags,
+        musa_flags,
+        False,
+        pch_hpp=pch_hpp,
+        pch_gch=pch_gch,
+    )
     rebuilt = _compile_units(units, name, verbose)
 
     objects = [unit.object for unit in units]
@@ -744,7 +877,6 @@ def load_inline(
     dlink: bool = False,
     dlink_libraries: Sequence[str] | None = None,
 ):
-    """Compile inline C++ and MUSA (``.mu``) source strings into an extension."""
     cpp_list = [cpp_sources] if isinstance(cpp_sources, str) else list(cpp_sources)
     mu_list = [musa_sources] if isinstance(musa_sources, str) else list(musa_sources)
     cpp_list = [source for source in cpp_list if source and source.strip()]
@@ -786,80 +918,50 @@ def load_inline(
 
 
 # ---------------------------------------------------------------------------
-# Public: runtime registration of pre-built libraries
+# Public: runtime registration of pre-built libraries (MATE / MUTLASS / custom ops)
 # ---------------------------------------------------------------------------
 
 
 def _global_namespace() -> ctypes.CDLL:
-    """Handle for ``dlsym`` in the global scope (``RTLD_DEFAULT``)."""
     return ctypes.CDLL(None)
 
 
 def _custom_search_dirs() -> list[str]:
     dirs = [os.path.join(_build.musa_home(), "lib"), *library_paths()]
     for entry in os.environ.get("LD_LIBRARY_PATH", "").split(":"):
-        if entry:
+        if entry and entry not in dirs:
             dirs.append(entry)
-    for entry in os.environ.get("TP_MUSA_CUSTOM_OPS_DIRS", "").split(":"):
-        if entry:
-            dirs.append(entry)
-    return [path for path in dirs if os.path.isdir(path)]
+    return dirs
 
 
-def _resolve_custom_path(spec: str) -> str:
-    if os.path.sep in spec or spec.startswith("."):
-        path = os.path.abspath(spec)
-        if not os.path.isfile(path):
-            raise FileNotFoundError(f"custom operator library not found: {spec}")
-        return path
-    for directory in _custom_search_dirs():
-        candidate = os.path.join(directory, spec)
-        if os.path.isfile(candidate):
-            return candidate
-    raise FileNotFoundError(
-        f"custom operator library {spec!r} not found in "
-        + ", ".join(_custom_search_dirs())
-    )
+def load_custom_ops(*paths: str, verbose: bool = False) -> list[ctypes.CDLL]:
+    """Load one or more pre-built shared libraries with ``RTLD_GLOBAL``."""
+    handles: list[ctypes.CDLL] = []
+    for raw in paths:
+        if not raw:
+            continue
+        resolved = os.path.abspath(raw)
+        if not os.path.isfile(resolved):
+            for base in _custom_search_dirs():
+                cand = os.path.join(base, raw)
+                if os.path.isfile(cand):
+                    resolved = cand
+                    break
+        if not os.path.isfile(resolved):
+            raise FileNotFoundError(f"custom op library not found: {raw}")
+        with _LOCK:
+            if resolved not in _CUSTOM_HANDLES:
+                if verbose:
+                    print(f"loading custom MUSA ops: {resolved}", file=sys.stderr)
+                _CUSTOM_HANDLES[resolved] = ctypes.CDLL(resolved, mode=ctypes.RTLD_GLOBAL)
+            handles.append(_CUSTOM_HANDLES[resolved])
+    return handles
 
 
-def load_custom_ops(*paths: str, verbose: bool = False) -> list[str]:
-    """Load pre-built operator libraries and make their symbols visible.
-
-    The library is opened with ``RTLD_GLOBAL``, so its static
-    ``TENSORPLAY_LIBRARY_IMPL`` registrations run immediately and its
-    ``tp_musa_*`` entry points become reachable through :func:`resolve_symbol`.
-    Paths may be absolute files or bare library names searched next to the
-    MUSA runtime.  Loading errors are reported, never swallowed.
-    """
-    if not paths:
-        raise ValueError("load_custom_ops() needs at least one library path")
-    loaded: list[str] = []
-    with _LOCK:
-        for spec in paths:
-            path = _resolve_custom_path(spec)
-            if path in _CUSTOM_HANDLES:
-                loaded.append(path)
-                continue
-            if verbose:
-                print(f"loading custom operators from {path}", file=sys.stderr)
-            try:
-                handle = ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
-            except OSError as error:
-                raise RuntimeError(
-                    f"cannot load custom operator library {path}: {error}"
-                ) from error
-            _CUSTOM_HANDLES[path] = handle
-            loaded.append(path)
-    return loaded
-
-
-def resolve_symbol(name: str):
-    """Resolve a function symbol through the global dynamic scope.
-
-    Finds the backend and any library registered with :func:`load_custom_ops`
-    without requiring a handle, mirroring ``dlsym(RTLD_DEFAULT, name)``.
-    """
-    try:
-        return getattr(_global_namespace(), name)
-    except AttributeError as error:
-        raise RuntimeError(f"symbol {name!r} is not visible in the global scope") from error
+def resolve_symbol(name: str, library: ctypes.CDLL | None = None):
+    """Resolve a C symbol from ``library`` or the global ``RTLD_DEFAULT`` scope."""
+    target = library if library is not None else _global_namespace()
+    fn = getattr(target, name, None)
+    if fn is None:
+        raise AttributeError(f"symbol {name!r} is not loaded in the current process")
+    return fn

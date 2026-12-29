@@ -37,11 +37,6 @@ int guarded(const Body& body) {
     }
 }
 
-GraphInstance& legacy_instance() {
-    static auto* inst = new GraphInstance();
-    return *inst;
-}
-
 void reset_instance(GraphInstance* g) {
     std::lock_guard<std::mutex> lock(g->lock);
     if (g->capturing && g->capture_stream != nullptr) {
@@ -79,6 +74,14 @@ extern "C" {
 const char* tp_musa_capture_last_error() { return g_message.c_str(); }
 
 uint64_t tp_musa_graph_pool_handle() { return next_graph_pool_id(); }
+
+int64_t tp_musa_graph_pool_use_count(int index, uint64_t pool_id) {
+    try {
+        return pool_use_count(index, pool_id);
+    } catch (...) {
+        return 0;
+    }
+}
 
 void* tp_musa_graph_create() { return new GraphInstance(); }
 
@@ -197,21 +200,5 @@ int tp_musa_graph_reset(void* handle) {
         reset_instance(static_cast<GraphInstance*>(handle));
     });
 }
-
-// Legacy single-graph C ABI kept for backward compatibility.
-int tp_musa_capture_ready() { return tp_musa_graph_ready(&legacy_instance()); }
-void tp_musa_capture_stats(int64_t* out) { tp_musa_graph_stats(&legacy_instance(), out); }
-int tp_musa_capture_begin(int index) {
-    return tp_musa_graph_capture_begin(&legacy_instance(), index, nullptr, 0, 2);
-}
-int tp_musa_capture_end(int index) {
-    (void)index;
-    return tp_musa_graph_capture_end(&legacy_instance());
-}
-int tp_musa_capture_invoke(int index) {
-    (void)index;
-    return tp_musa_graph_replay(&legacy_instance(), nullptr);
-}
-int tp_musa_capture_reset() { return tp_musa_graph_reset(&legacy_instance()); }
 
 } // extern "C"

@@ -262,6 +262,54 @@ public:
         return DataPtr(block->ptr, block, &release, placed);
     }
 
+    void* alloc_raw_device(size_t nbytes, int index) const {
+        if (nbytes == 0) return nullptr;
+        const int dev = index < 0 ? current_device() : index;
+        Block* block = alloc_block(dev, round_size(nbytes), musa::stream(dev));
+        {
+            std::lock_guard<std::mutex> lock(raw_mutex_);
+            raw_blocks_[block->ptr] = block;
+        }
+        return block->ptr;
+    }
+
+    void free_raw_device(void* ptr) {
+        if (ptr == nullptr) return;
+        Block* block = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(raw_mutex_);
+            auto it = raw_blocks_.find(ptr);
+            if (it == raw_blocks_.end()) return;
+            block = it->second;
+            raw_blocks_.erase(it);
+        }
+        free_block(block);
+    }
+
+    TP_Status allocate_stable(size_t nbytes, TP_Device device, void** out_ptr, void** out_ctx,
+                              TP_DeleterFn* out_deleter) const {
+        try {
+            const int index = device.index < 0 ? current_device() : static_cast<int>(device.index);
+            if (nbytes == 0) {
+                *out_ptr = nullptr;
+                *out_ctx = nullptr;
+                *out_deleter = nullptr;
+                return TP_OK;
+            }
+            Block* block = alloc_block(index, round_size(nbytes), musa::stream(index));
+            *out_ptr = block->ptr;
+            *out_ctx = block;
+            *out_deleter = &release;
+            return TP_OK;
+        } catch (const std::exception& e) {
+            tp_stable_set_error(TP_ERR_OUT_OF_MEMORY, e.what());
+            return TP_ERR_OUT_OF_MEMORY;
+        } catch (...) {
+            tp_stable_set_error(TP_ERR_UNKNOWN, "unknown error in musa::CachingAllocator");
+            return TP_ERR_UNKNOWN;
+        }
+    }
+
     MemoryStats stats(int index) {
         std::lock_guard<std::mutex> lock(mutex_);
         process_events_locked(index);
@@ -426,6 +474,17 @@ public:
         };
         release_one(state.private_small_pools);
         release_one(state.private_large_pools);
+    }
+
+    int64_t pool_use_count(int index, uint64_t pool_id) {
+        if (pool_id == 0) return 0;
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto& state = states_.at(index);
+        int64_t live = 0;
+        for (const auto& [addr, blk] : state.active_blocks) {
+            if (blk->pool_id == pool_id) ++live;
+        }
+        return live;
     }
 
     std::pair<int64_t, int64_t> pool_capture_stats(int index, uint64_t pool_id) {
@@ -869,6 +928,8 @@ private:
 
     mutable std::mutex mutex_;
     mutable std::array<DeviceAllocatorState, kMaxDevices> states_;
+    mutable std::mutex raw_mutex_;
+    mutable std::unordered_map<void*, Block*> raw_blocks_;
     std::atomic<uint64_t> next_pool_id_{1};
     std::atomic<bool> expandable_segments_{false};
 };
@@ -887,6 +948,29 @@ public:
         if (nbytes == 0) return DataPtr(nullptr, nullptr, &release, Device(DeviceType::CPU));
         void* ptr = alloc_raw(nbytes);
         return DataPtr(ptr, ptr, &release, Device(DeviceType::CPU));
+    }
+
+    TP_Status allocate_stable(size_t nbytes, TP_Device, void** out_ptr, void** out_ctx,
+                              TP_DeleterFn* out_deleter) const {
+        try {
+            if (nbytes == 0) {
+                *out_ptr = nullptr;
+                *out_ctx = nullptr;
+                *out_deleter = nullptr;
+                return TP_OK;
+            }
+            void* ptr = alloc_raw(nbytes);
+            *out_ptr = ptr;
+            *out_ctx = ptr;
+            *out_deleter = &release;
+            return TP_OK;
+        } catch (const std::exception& e) {
+            tp_stable_set_error(TP_ERR_OUT_OF_MEMORY, e.what());
+            return TP_ERR_OUT_OF_MEMORY;
+        } catch (...) {
+            tp_stable_set_error(TP_ERR_UNKNOWN, "unknown error in musa::CachingHostAllocator");
+            return TP_ERR_UNKNOWN;
+        }
     }
 
     void* alloc_raw(size_t nbytes) const {
@@ -966,12 +1050,51 @@ private:
     mutable std::unordered_map<size_t, std::vector<void*>> free_buckets_;
 };
 
-static ::tensorplay::detail::AllocatorRegisterer g_register_allocator(
-    DeviceType::PrivateUse1, &CachingAllocator::instance());
+TP_Status stable_dev_alloc(void*, size_t nbytes, TP_Device device, void** out_ptr, void** out_ctx,
+                           TP_DeleterFn* out_deleter) {
+    return CachingAllocator::instance().allocate_stable(nbytes, device, out_ptr, out_ctx,
+                                                        out_deleter);
+}
+
+TP_Status stable_pin_alloc(void*, size_t nbytes, TP_Device device, void** out_ptr, void** out_ctx,
+                           TP_DeleterFn* out_deleter) {
+    return CachingHostAllocator::instance().allocate_stable(nbytes, device, out_ptr, out_ctx,
+                                                            out_deleter);
+}
+
+const TP_AllocatorVTable g_stable_device_allocator = {
+    sizeof(TP_AllocatorVTable),
+    nullptr,
+    &stable_dev_alloc,
+};
+
+const TP_AllocatorVTable g_stable_pinned_allocator = {
+    sizeof(TP_AllocatorVTable),
+    nullptr,
+    &stable_pin_alloc,
+};
+
+struct StableAllocatorRegistrar {
+    StableAllocatorRegistrar() {
+        (void)tp_stable_set_allocator(TP_DEVICE_PRIVATEUSE1, &g_stable_device_allocator, 1);
+    }
+};
+
+[[maybe_unused]] StableAllocatorRegistrar g_register_allocator;
 
 } // namespace
 
 Allocator* allocator() { return &CachingAllocator::instance(); }
+
+const TP_AllocatorVTable* stable_device_allocator_vtable() { return &g_stable_device_allocator; }
+
+const TP_AllocatorVTable* stable_pinned_allocator_vtable() { return &g_stable_pinned_allocator; }
+
+void* raw_alloc(size_t nbytes, int device) {
+    return CachingAllocator::instance().alloc_raw_device(nbytes, device);
+}
+
+void raw_delete(void* ptr) { CachingAllocator::instance().free_raw_device(ptr); }
 
 Allocator* pinned_host_allocator() { return &CachingHostAllocator::instance(); }
 
@@ -1045,6 +1168,10 @@ void end_allocate_to_pool(int index, musaStream_t s, uint64_t pool_id) {
 
 void release_pool(int index, uint64_t pool_id) {
     CachingAllocator::instance().release_pool(index, pool_id);
+}
+
+int64_t pool_use_count(int index, uint64_t pool_id) {
+    return CachingAllocator::instance().pool_use_count(index, pool_id);
 }
 
 std::pair<int64_t, int64_t> pool_capture_stats(int index, uint64_t pool_id) {

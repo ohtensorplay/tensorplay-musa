@@ -106,7 +106,6 @@ def _bindings():
     declare("tp_musa_mccl_stream_idle", [ctypes.c_int])
     declare("tp_musa_mccl_all_reduce_premul_sum",
             [ptr, ptr, size, ctypes.c_int, ctypes.c_double, ctypes.c_int, ptr])
-    declare("tp_musa_mccl_comm_get_async_error", [ptr])
     declare("tp_musa_mccl_last_error", [], ctypes.c_char_p)
     return lib
 
@@ -203,12 +202,17 @@ class _McclWork:
 
     def __del__(self) -> None:
         ev = getattr(self, "_event", None)
-        if ev:
-            try:
-                _bindings().tp_musa_mccl_event_destroy(ev)
-            except Exception:
-                pass
-            self._event = None
+        if not ev:
+            return
+        self._event = None
+        import sys as _sys
+
+        if _sys is None or _sys.is_finalizing():
+            return
+        try:
+            _bindings().tp_musa_mccl_event_destroy(ev)
+        except Exception:
+            pass
 
 
 @contextlib.contextmanager
@@ -753,28 +757,7 @@ def register() -> None:
     except Exception:
         return
     if "mccl" not in dc.Backend.backend_list:
-        dc.Backend.register_backend("mccl", create_process_group, devices=["musa"],
-                                    _backend_type="mccl")
+        dc.Backend.register_backend(
+            "mccl", create_process_group, devices=["musa"], _backend_type="mccl"
+        )
     dc.register_device_backend("mccl", create_process_group)
-
-    # Route batch_isend_irecv on MUSA/MCCL through mcclGroupStart/mcclGroupEnd.
-    orig_batch = getattr(dc, "batch_isend_irecv", None)
-    if orig_batch is not None and not getattr(orig_batch, "_tp_musa_mccl_wrapped", False):
-        def _mccl_batch_isend_irecv(p2p_op_list):
-            uses_musa = any(
-                getattr(getattr(op, "tensor", None), "device", None) is not None
-                and op.tensor.device.type == "musa"
-                for op in p2p_op_list
-            )
-            if uses_musa and is_available():
-                with coalescing_manager():
-                    return orig_batch(p2p_op_list)
-            return orig_batch(p2p_op_list)
-
-        _mccl_batch_isend_irecv._tp_musa_mccl_wrapped = True  # type: ignore[attr-defined]
-        dc.batch_isend_irecv = _mccl_batch_isend_irecv
-        try:
-            import tensorplay.distributed as dist_mod
-            dist_mod.batch_isend_irecv = _mccl_batch_isend_irecv
-        except Exception:
-            pass

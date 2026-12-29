@@ -26,7 +26,6 @@
 
 #include <mudnncxx/mudnn.h>
 
-#include "CpuFallback.h"
 #include "Dispatcher.h"
 #include "Mudnn.h"
 #include "MusaKernels.h"
@@ -761,8 +760,7 @@ std::optional<Tensor> transpose_grad_weight_core(const Tensor& grad_output, cons
 
 // The bias gradient is the output gradient summed over every axis but the
 // channel one.
-std::optional<Tensor> grad_bias_core(const Tensor& grad_output, int64_t channels) {
-    const int index = index_of(grad_output.device());
+std::optional<Tensor> grad_bias_core_impl(const Tensor& grad_output, int64_t channels) {
     if (!grad_output.device().is_privateuse1() || grad_output.dim() < 3 ||
         grad_output.dim() > 5 || grad_output.size(1) != channels) {
         return std::nullopt;
@@ -796,7 +794,7 @@ std::optional<Tensor> forward_entry(const Tensor& input, const Tensor& weight, c
     return axis.lower(*r);
 }
 
-std::optional<Tensor> grad_input_entry(const Tensor& grad_output, const Tensor& input,
+std::optional<Tensor> grad_input_entry_impl(const Tensor& grad_output, const Tensor& input,
                                        const Tensor& weight, const std::vector<int64_t>& stride,
                                        const std::vector<int64_t>& padding,
                                        const std::vector<int64_t>& dilation, int64_t groups) {
@@ -812,7 +810,7 @@ std::optional<Tensor> grad_input_entry(const Tensor& grad_output, const Tensor& 
     return axis.lower(*r);
 }
 
-std::optional<Tensor> grad_weight_entry(const Tensor& grad_output, const Tensor& input,
+std::optional<Tensor> grad_weight_entry_impl(const Tensor& grad_output, const Tensor& input,
                                         const Tensor& weight, const std::vector<int64_t>& stride,
                                         const std::vector<int64_t>& padding,
                                         const std::vector<int64_t>& dilation, int64_t groups) {
@@ -844,7 +842,7 @@ std::optional<Tensor> transpose_entry(const Tensor& input, const Tensor& weight,
     return axis.lower(*r);
 }
 
-std::optional<Tensor> transpose_grad_input_entry(const Tensor& grad_output, const Tensor& input,
+std::optional<Tensor> transpose_grad_input_entry_impl(const Tensor& grad_output, const Tensor& input,
                                                  const Tensor& weight,
                                                  const std::vector<int64_t>& stride,
                                                  const std::vector<int64_t>& padding,
@@ -869,7 +867,7 @@ std::optional<Tensor> transpose_grad_input_entry(const Tensor& grad_output, cons
     return axis.lower(leading_region(*r, want));
 }
 
-std::optional<Tensor> transpose_grad_weight_entry(const Tensor& grad_output, const Tensor& input,
+std::optional<Tensor> transpose_grad_weight_entry_impl(const Tensor& grad_output, const Tensor& input,
                                                   const Tensor& weight,
                                                   const std::vector<int64_t>& stride,
                                                   const std::vector<int64_t>& padding,
@@ -902,7 +900,7 @@ Tensor conv1d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bi
                                groups)) {
         return *r;
     }
-    return cpu_fallback::Kernel<"conv1d", sig::conv1d>::call(input, weight, bias, stride, padding,
+    return audited_host_fallback<"conv1d", sig::conv1d>(input, weight, bias, stride, padding,
                                                              dilation, groups);
 }
 
@@ -913,7 +911,7 @@ Tensor conv2d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bi
                                groups)) {
         return *r;
     }
-    return cpu_fallback::Kernel<"conv2d", sig::conv2d>::call(input, weight, bias, stride, padding,
+    return audited_host_fallback<"conv2d", sig::conv2d>(input, weight, bias, stride, padding,
                                                              dilation, groups);
 }
 
@@ -924,102 +922,10 @@ Tensor conv3d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bi
                                groups)) {
         return *r;
     }
-    return cpu_fallback::Kernel<"conv3d", sig::conv3d>::call(input, weight, bias, stride, padding,
+    return audited_host_fallback<"conv3d", sig::conv3d>(input, weight, bias, stride, padding,
                                                              dilation, groups);
 }
 
-Tensor conv1d_grad_input_kernel(const Tensor& grad_output, const Tensor& input,
-                                const Tensor& weight, const std::vector<int64_t>& stride,
-                                const std::vector<int64_t>& padding,
-                                const std::vector<int64_t>& dilation, int64_t groups) {
-    if (auto r = grad_input_entry(grad_output, input, weight, stride, padding, dilation, groups)) {
-        return *r;
-    }
-    return cpu_fallback::Kernel<"conv1d_grad_input", sig::conv1d_grad_input>::call(
-        grad_output, input, weight, stride, padding, dilation, groups);
-}
-
-Tensor conv2d_grad_input_kernel(const Tensor& grad_output, const Tensor& input,
-                                const Tensor& weight, const std::vector<int64_t>& stride,
-                                const std::vector<int64_t>& padding,
-                                const std::vector<int64_t>& dilation, int64_t groups) {
-    if (auto r = grad_input_entry(grad_output, input, weight, stride, padding, dilation, groups)) {
-        return *r;
-    }
-    return cpu_fallback::Kernel<"conv2d_grad_input", sig::conv2d_grad_input>::call(
-        grad_output, input, weight, stride, padding, dilation, groups);
-}
-
-Tensor conv3d_grad_input_kernel(const Tensor& grad_output, const Tensor& input,
-                                const Tensor& weight, const std::vector<int64_t>& stride,
-                                const std::vector<int64_t>& padding,
-                                const std::vector<int64_t>& dilation, int64_t groups) {
-    if (auto r = grad_input_entry(grad_output, input, weight, stride, padding, dilation, groups)) {
-        return *r;
-    }
-    return cpu_fallback::Kernel<"conv3d_grad_input", sig::conv3d_grad_input>::call(
-        grad_output, input, weight, stride, padding, dilation, groups);
-}
-
-Tensor conv1d_grad_weight_kernel(const Tensor& grad_output, const Tensor& input,
-                                 const Tensor& weight, const std::vector<int64_t>& stride,
-                                 const std::vector<int64_t>& padding,
-                                 const std::vector<int64_t>& dilation, int64_t groups) {
-    if (auto r = grad_weight_entry(grad_output, input, weight, stride, padding, dilation, groups)) {
-        return *r;
-    }
-    return cpu_fallback::Kernel<"conv1d_grad_weight", sig::conv1d_grad_weight>::call(
-        grad_output, input, weight, stride, padding, dilation, groups);
-}
-
-Tensor conv2d_grad_weight_kernel(const Tensor& grad_output, const Tensor& input,
-                                 const Tensor& weight, const std::vector<int64_t>& stride,
-                                 const std::vector<int64_t>& padding,
-                                 const std::vector<int64_t>& dilation, int64_t groups) {
-    if (auto r = grad_weight_entry(grad_output, input, weight, stride, padding, dilation, groups)) {
-        return *r;
-    }
-    return cpu_fallback::Kernel<"conv2d_grad_weight", sig::conv2d_grad_weight>::call(
-        grad_output, input, weight, stride, padding, dilation, groups);
-}
-
-Tensor conv3d_grad_weight_kernel(const Tensor& grad_output, const Tensor& input,
-                                 const Tensor& weight, const std::vector<int64_t>& stride,
-                                 const std::vector<int64_t>& padding,
-                                 const std::vector<int64_t>& dilation, int64_t groups) {
-    if (auto r = grad_weight_entry(grad_output, input, weight, stride, padding, dilation, groups)) {
-        return *r;
-    }
-    return cpu_fallback::Kernel<"conv3d_grad_weight", sig::conv3d_grad_weight>::call(
-        grad_output, input, weight, stride, padding, dilation, groups);
-}
-
-Tensor conv1d_grad_bias_kernel(const Tensor& grad_output, const Tensor& input,
-                               const Tensor& weight, const std::vector<int64_t>& stride,
-                               const std::vector<int64_t>& padding,
-                               const std::vector<int64_t>& dilation, int64_t groups) {
-    if (auto r = grad_bias_core(grad_output, weight.size(0))) return *r;
-    return cpu_fallback::Kernel<"conv1d_grad_bias", sig::conv1d_grad_bias>::call(
-        grad_output, input, weight, stride, padding, dilation, groups);
-}
-
-Tensor conv2d_grad_bias_kernel(const Tensor& grad_output, const Tensor& input,
-                               const Tensor& weight, const std::vector<int64_t>& stride,
-                               const std::vector<int64_t>& padding,
-                               const std::vector<int64_t>& dilation, int64_t groups) {
-    if (auto r = grad_bias_core(grad_output, weight.size(0))) return *r;
-    return cpu_fallback::Kernel<"conv2d_grad_bias", sig::conv2d_grad_bias>::call(
-        grad_output, input, weight, stride, padding, dilation, groups);
-}
-
-Tensor conv3d_grad_bias_kernel(const Tensor& grad_output, const Tensor& input,
-                               const Tensor& weight, const std::vector<int64_t>& stride,
-                               const std::vector<int64_t>& padding,
-                               const std::vector<int64_t>& dilation, int64_t groups) {
-    if (auto r = grad_bias_core(grad_output, weight.size(0))) return *r;
-    return cpu_fallback::Kernel<"conv3d_grad_bias", sig::conv3d_grad_bias>::call(
-        grad_output, input, weight, stride, padding, dilation, groups);
-}
 
 Tensor conv_transpose1d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bias,
                                const std::vector<int64_t>& stride,
@@ -1030,7 +936,7 @@ Tensor conv_transpose1d_kernel(const Tensor& input, const Tensor& weight, const 
                                  groups, dilation)) {
         return *r;
     }
-    return cpu_fallback::Kernel<"conv_transpose1d", sig::conv_transpose1d>::call(
+    return audited_host_fallback<"conv_transpose1d", sig::conv_transpose1d>(
         input, weight, bias, stride, padding, output_padding, groups, dilation);
 }
 
@@ -1043,7 +949,7 @@ Tensor conv_transpose2d_kernel(const Tensor& input, const Tensor& weight, const 
                                  groups, dilation)) {
         return *r;
     }
-    return cpu_fallback::Kernel<"conv_transpose2d", sig::conv_transpose2d>::call(
+    return audited_host_fallback<"conv_transpose2d", sig::conv_transpose2d>(
         input, weight, bias, stride, padding, output_padding, groups, dilation);
 }
 
@@ -1056,166 +962,68 @@ Tensor conv_transpose3d_kernel(const Tensor& input, const Tensor& weight, const 
                                  groups, dilation)) {
         return *r;
     }
-    return cpu_fallback::Kernel<"conv_transpose3d", sig::conv_transpose3d>::call(
+    return audited_host_fallback<"conv_transpose3d", sig::conv_transpose3d>(
         input, weight, bias, stride, padding, output_padding, groups, dilation);
 }
 
-Tensor conv_transpose1d_grad_input_kernel(const Tensor& grad_output, const Tensor& input,
-                                          const Tensor& weight, const std::vector<int64_t>& stride,
-                                          const std::vector<int64_t>& padding,
-                                          const std::vector<int64_t>& output_padding,
-                                          int64_t groups, const std::vector<int64_t>& dilation) {
-    if (auto r = transpose_grad_input_entry(grad_output, input, weight, stride, padding,
-                                            output_padding, groups, dilation)) {
-        return *r;
-    }
-    return cpu_fallback::Kernel<"conv_transpose1d_grad_input",
-                                sig::conv_transpose1d_grad_input>::call(
-        grad_output, input, weight, stride, padding, output_padding, groups, dilation);
-}
-
-Tensor conv_transpose2d_grad_input_kernel(const Tensor& grad_output, const Tensor& input,
-                                          const Tensor& weight, const std::vector<int64_t>& stride,
-                                          const std::vector<int64_t>& padding,
-                                          const std::vector<int64_t>& output_padding,
-                                          int64_t groups, const std::vector<int64_t>& dilation) {
-    if (auto r = transpose_grad_input_entry(grad_output, input, weight, stride, padding,
-                                            output_padding, groups, dilation)) {
-        return *r;
-    }
-    return cpu_fallback::Kernel<"conv_transpose2d_grad_input",
-                                sig::conv_transpose2d_grad_input>::call(
-        grad_output, input, weight, stride, padding, output_padding, groups, dilation);
-}
-
-Tensor conv_transpose3d_grad_input_kernel(const Tensor& grad_output, const Tensor& input,
-                                          const Tensor& weight, const std::vector<int64_t>& stride,
-                                          const std::vector<int64_t>& padding,
-                                          const std::vector<int64_t>& output_padding,
-                                          int64_t groups, const std::vector<int64_t>& dilation) {
-    if (auto r = transpose_grad_input_entry(grad_output, input, weight, stride, padding,
-                                            output_padding, groups, dilation)) {
-        return *r;
-    }
-    return cpu_fallback::Kernel<"conv_transpose3d_grad_input",
-                                sig::conv_transpose3d_grad_input>::call(
-        grad_output, input, weight, stride, padding, output_padding, groups, dilation);
-}
-
-Tensor conv_transpose1d_grad_weight_kernel(const Tensor& grad_output, const Tensor& input,
-                                           const Tensor& weight,
-                                           const std::vector<int64_t>& stride,
-                                           const std::vector<int64_t>& padding,
-                                           const std::vector<int64_t>& output_padding,
-                                           int64_t groups, const std::vector<int64_t>& dilation) {
-    if (auto r = transpose_grad_weight_entry(grad_output, input, weight, stride, padding,
-                                             output_padding, groups, dilation)) {
-        return *r;
-    }
-    return cpu_fallback::Kernel<"conv_transpose1d_grad_weight",
-                                sig::conv_transpose1d_grad_weight>::call(
-        grad_output, input, weight, stride, padding, output_padding, groups, dilation);
-}
-
-Tensor conv_transpose2d_grad_weight_kernel(const Tensor& grad_output, const Tensor& input,
-                                           const Tensor& weight,
-                                           const std::vector<int64_t>& stride,
-                                           const std::vector<int64_t>& padding,
-                                           const std::vector<int64_t>& output_padding,
-                                           int64_t groups, const std::vector<int64_t>& dilation) {
-    if (auto r = transpose_grad_weight_entry(grad_output, input, weight, stride, padding,
-                                             output_padding, groups, dilation)) {
-        return *r;
-    }
-    return cpu_fallback::Kernel<"conv_transpose2d_grad_weight",
-                                sig::conv_transpose2d_grad_weight>::call(
-        grad_output, input, weight, stride, padding, output_padding, groups, dilation);
-}
-
-Tensor conv_transpose3d_grad_weight_kernel(const Tensor& grad_output, const Tensor& input,
-                                           const Tensor& weight,
-                                           const std::vector<int64_t>& stride,
-                                           const std::vector<int64_t>& padding,
-                                           const std::vector<int64_t>& output_padding,
-                                           int64_t groups, const std::vector<int64_t>& dilation) {
-    if (auto r = transpose_grad_weight_entry(grad_output, input, weight, stride, padding,
-                                             output_padding, groups, dilation)) {
-        return *r;
-    }
-    return cpu_fallback::Kernel<"conv_transpose3d_grad_weight",
-                                sig::conv_transpose3d_grad_weight>::call(
-        grad_output, input, weight, stride, padding, output_padding, groups, dilation);
-}
-
-Tensor conv_transpose1d_grad_bias_kernel(const Tensor& grad_output, const Tensor& input,
-                                         const Tensor& weight, const std::vector<int64_t>& stride,
-                                         const std::vector<int64_t>& padding,
-                                         const std::vector<int64_t>& output_padding, int64_t groups,
-                                         const std::vector<int64_t>& dilation) {
-    if (auto r = grad_bias_core(grad_output, weight.size(1) * groups)) return *r;
-    return cpu_fallback::Kernel<"conv_transpose1d_grad_bias",
-                                sig::conv_transpose1d_grad_bias>::call(
-        grad_output, input, weight, stride, padding, output_padding, groups, dilation);
-}
-
-Tensor conv_transpose2d_grad_bias_kernel(const Tensor& grad_output, const Tensor& input,
-                                         const Tensor& weight, const std::vector<int64_t>& stride,
-                                         const std::vector<int64_t>& padding,
-                                         const std::vector<int64_t>& output_padding, int64_t groups,
-                                         const std::vector<int64_t>& dilation) {
-    if (auto r = grad_bias_core(grad_output, weight.size(1) * groups)) return *r;
-    return cpu_fallback::Kernel<"conv_transpose2d_grad_bias",
-                                sig::conv_transpose2d_grad_bias>::call(
-        grad_output, input, weight, stride, padding, output_padding, groups, dilation);
-}
-
-Tensor conv_transpose3d_grad_bias_kernel(const Tensor& grad_output, const Tensor& input,
-                                         const Tensor& weight, const std::vector<int64_t>& stride,
-                                         const std::vector<int64_t>& padding,
-                                         const std::vector<int64_t>& output_padding, int64_t groups,
-                                         const std::vector<int64_t>& dilation) {
-    if (auto r = grad_bias_core(grad_output, weight.size(1) * groups)) return *r;
-    return cpu_fallback::Kernel<"conv_transpose3d_grad_bias",
-                                sig::conv_transpose3d_grad_bias>::call(
-        grad_output, input, weight, stride, padding, output_padding, groups, dilation);
-}
 
 } // namespace
 
-TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSADnnKernels) {
+namespace conv_detail {
+
+std::optional<Tensor> grad_input_entry(const Tensor& grad_output, const Tensor& input,
+                                       const Tensor& weight, const std::vector<int64_t>& stride,
+                                       const std::vector<int64_t>& padding,
+                                       const std::vector<int64_t>& dilation, int64_t groups) {
+    return grad_input_entry_impl(grad_output, input, weight, stride, padding,
+                                                dilation, groups);
+}
+
+std::optional<Tensor> grad_weight_entry(const Tensor& grad_output, const Tensor& input,
+                                        const Tensor& weight, const std::vector<int64_t>& stride,
+                                        const std::vector<int64_t>& padding,
+                                        const std::vector<int64_t>& dilation, int64_t groups) {
+    return grad_weight_entry_impl(grad_output, input, weight, stride, padding,
+                                                 dilation, groups);
+}
+
+std::optional<Tensor> transpose_grad_input_entry(const Tensor& grad_output, const Tensor& input,
+                                                 const Tensor& weight,
+                                                 const std::vector<int64_t>& stride,
+                                                 const std::vector<int64_t>& padding,
+                                                 const std::vector<int64_t>& output_padding,
+                                                 int64_t groups,
+                                                 const std::vector<int64_t>& dilation) {
+    return transpose_grad_input_entry_impl(grad_output, input, weight, stride,
+                                                          padding, output_padding, groups,
+                                                          dilation);
+}
+
+std::optional<Tensor> transpose_grad_weight_entry(const Tensor& grad_output, const Tensor& input,
+                                                  const Tensor& weight,
+                                                  const std::vector<int64_t>& stride,
+                                                  const std::vector<int64_t>& padding,
+                                                  const std::vector<int64_t>& output_padding,
+                                                  int64_t groups,
+                                                  const std::vector<int64_t>& dilation) {
+    return transpose_grad_weight_entry_impl(grad_output, input, weight, stride,
+                                                           padding, output_padding, groups,
+                                                           dilation);
+}
+
+std::optional<Tensor> grad_bias_core(const Tensor& grad_output, int64_t channels) {
+    return grad_bias_core_impl(grad_output, channels);
+}
+
+} // namespace conv_detail
+
+TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSADnnForwardKernels) {
     m.impl("conv1d", static_cast<sig::conv1d*>(&conv1d_kernel));
     m.impl("conv2d", static_cast<sig::conv2d*>(&conv2d_kernel));
     m.impl("conv3d", static_cast<sig::conv3d*>(&conv3d_kernel));
-    m.impl("conv1d_grad_input", static_cast<sig::conv1d_grad_input*>(&conv1d_grad_input_kernel));
-    m.impl("conv2d_grad_input", static_cast<sig::conv2d_grad_input*>(&conv2d_grad_input_kernel));
-    m.impl("conv3d_grad_input", static_cast<sig::conv3d_grad_input*>(&conv3d_grad_input_kernel));
-    m.impl("conv1d_grad_weight", static_cast<sig::conv1d_grad_weight*>(&conv1d_grad_weight_kernel));
-    m.impl("conv2d_grad_weight", static_cast<sig::conv2d_grad_weight*>(&conv2d_grad_weight_kernel));
-    m.impl("conv3d_grad_weight", static_cast<sig::conv3d_grad_weight*>(&conv3d_grad_weight_kernel));
-    m.impl("conv1d_grad_bias", static_cast<sig::conv1d_grad_bias*>(&conv1d_grad_bias_kernel));
-    m.impl("conv2d_grad_bias", static_cast<sig::conv2d_grad_bias*>(&conv2d_grad_bias_kernel));
-    m.impl("conv3d_grad_bias", static_cast<sig::conv3d_grad_bias*>(&conv3d_grad_bias_kernel));
     m.impl("conv_transpose1d", static_cast<sig::conv_transpose1d*>(&conv_transpose1d_kernel));
     m.impl("conv_transpose2d", static_cast<sig::conv_transpose2d*>(&conv_transpose2d_kernel));
     m.impl("conv_transpose3d", static_cast<sig::conv_transpose3d*>(&conv_transpose3d_kernel));
-    m.impl("conv_transpose1d_grad_input",
-           static_cast<sig::conv_transpose1d_grad_input*>(&conv_transpose1d_grad_input_kernel));
-    m.impl("conv_transpose2d_grad_input",
-           static_cast<sig::conv_transpose2d_grad_input*>(&conv_transpose2d_grad_input_kernel));
-    m.impl("conv_transpose3d_grad_input",
-           static_cast<sig::conv_transpose3d_grad_input*>(&conv_transpose3d_grad_input_kernel));
-    m.impl("conv_transpose1d_grad_weight",
-           static_cast<sig::conv_transpose1d_grad_weight*>(&conv_transpose1d_grad_weight_kernel));
-    m.impl("conv_transpose2d_grad_weight",
-           static_cast<sig::conv_transpose2d_grad_weight*>(&conv_transpose2d_grad_weight_kernel));
-    m.impl("conv_transpose3d_grad_weight",
-           static_cast<sig::conv_transpose3d_grad_weight*>(&conv_transpose3d_grad_weight_kernel));
-    m.impl("conv_transpose1d_grad_bias",
-           static_cast<sig::conv_transpose1d_grad_bias*>(&conv_transpose1d_grad_bias_kernel));
-    m.impl("conv_transpose2d_grad_bias",
-           static_cast<sig::conv_transpose2d_grad_bias*>(&conv_transpose2d_grad_bias_kernel));
-    m.impl("conv_transpose3d_grad_bias",
-           static_cast<sig::conv_transpose3d_grad_bias*>(&conv_transpose3d_grad_bias_kernel));
 }
 
 extern "C" int tp_musa_conv2d_fused_algo(

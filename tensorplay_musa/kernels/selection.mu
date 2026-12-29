@@ -45,9 +45,9 @@ __global__ void arg_reduce_kernel(const T* __restrict__ src, int64_t* __restrict
         if (!has_val) {
             better = true;
             has_val = true;
-        } else if (isnan(v) && !isnan(best_v)) {
+        } else if (std::isnan(v) && !std::isnan(best_v)) {
             better = true;
-        } else if (!isnan(best_v)) {
+        } else if (!std::isnan(best_v)) {
             if (is_min ? (v < best_v) : (v > best_v)) better = true;
             else if (v == best_v && d < best_i) better = true;
         }
@@ -70,9 +70,9 @@ __global__ void arg_reduce_kernel(const T* __restrict__ src, int64_t* __restrict
                 bool take2 = false;
                 if (i1 < 0) {
                     take2 = true;
-                } else if (isnan(v2) && !isnan(v1)) {
+                } else if (std::isnan(v2) && !std::isnan(v1)) {
                     take2 = true;
-                } else if (!isnan(v1)) {
+                } else if (!std::isnan(v1)) {
                     if (is_min ? (v2 < v1) : (v2 > v1)) take2 = true;
                     else if (v2 == v1 && i2 < i1) take2 = true;
                 }
@@ -262,8 +262,8 @@ __global__ void bitonic_sort_rows_kernel(const T* __restrict__ src, T* __restric
                     } else if (pi) {
                         i_before_j = true;
                     } else {
-                        bool ni = isnan(vi);
-                        bool nj = isnan(vj);
+                        bool ni = std::isnan(vi);
+                        bool nj = std::isnan(vj);
                         if (ni != nj) {
                             // NaNs sort to the end (highest in asc, lowest in desc -> match PyTorch: NaN > all).
                             i_before_j = descending ? ni : !ni;

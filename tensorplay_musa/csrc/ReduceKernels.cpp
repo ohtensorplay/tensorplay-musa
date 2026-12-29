@@ -6,7 +6,6 @@
 #include <optional>
 #include <vector>
 
-#include "CpuFallback.h"
 #include "Dispatcher.h"
 #include "MusaKernels.h"
 #include "tensorplay/ops/KernelSignatures.h"
@@ -205,41 +204,41 @@ std::optional<Tensor> reduce_dims(const Tensor& self, std::vector<int64_t> dims,
 Tensor sum_kernel(const Tensor& self, DType dtype) {
     const DType out = sum_prod_dtype(self, dtype);
     if (auto r = reduce_dims(self, {}, false, RED_SUM, out)) return *r;
-    return cpu_fallback::Kernel<"sum", sig::sum>::call(self, dtype);
+    return audited_host_fallback<"sum", sig::sum>(self, dtype);
 }
 
 Tensor sum_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim,
                       DType dtype) {
     const DType out = sum_prod_dtype(self, dtype);
     if (auto r = reduce_dims(self, dim, keepdim, RED_SUM, out)) return *r;
-    return cpu_fallback::Kernel<"sum.dim_IntList", sig::sum__dim_IntList>::call(self, dim, keepdim,
+    return audited_host_fallback<"sum.dim_IntList", sig::sum__dim_IntList>(self, dim, keepdim,
                                                                                 dtype);
 }
 
 Tensor mean_kernel(const Tensor& self, DType dtype) {
     const DType out = mean_dtype(self, dtype);
     if (auto r = reduce_dims(self, {}, false, RED_MEAN, out)) return *r;
-    return cpu_fallback::Kernel<"mean", sig::mean>::call(self, dtype);
+    return audited_host_fallback<"mean", sig::mean>(self, dtype);
 }
 
 Tensor mean_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim,
                        DType dtype) {
     const DType out = mean_dtype(self, dtype);
     if (auto r = reduce_dims(self, dim, keepdim, RED_MEAN, out)) return *r;
-    return cpu_fallback::Kernel<"mean.dim", sig::mean__dim>::call(self, dim, keepdim, dtype);
+    return audited_host_fallback<"mean.dim", sig::mean__dim>(self, dim, keepdim, dtype);
 }
 
 Tensor prod_kernel(const Tensor& self, DType dtype) {
     const DType out = sum_prod_dtype(self, dtype);
     if (auto r = reduce_dims(self, {}, false, RED_PROD, out)) return *r;
-    return cpu_fallback::Kernel<"prod", sig::prod>::call(self, dtype);
+    return audited_host_fallback<"prod", sig::prod>(self, dtype);
 }
 
 Tensor prod_dim_intlist_kernel(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim,
                                DType dtype) {
     const DType out = sum_prod_dtype(self, dtype);
     if (auto r = reduce_dims(self, dim, keepdim, RED_PROD, out)) return *r;
-    return cpu_fallback::Kernel<"prod.dim_IntList", sig::prod__dim_IntList>::call(self, dim,
+    return audited_host_fallback<"prod.dim_IntList", sig::prod__dim_IntList>(self, dim,
                                                                                   keepdim, dtype);
 }
 
@@ -247,52 +246,52 @@ Tensor prod_dim_int_kernel(const Tensor& self, int64_t dim, bool keepdim,
                            std::optional<DType> dtype) {
     const DType out = sum_prod_dtype(self, dtype.value_or(DType::Undefined));
     if (auto r = reduce_dims(self, {dim}, keepdim, RED_PROD, out)) return *r;
-    return cpu_fallback::Kernel<"prod.dim_int", sig::prod__dim_int>::call(self, dim, keepdim,
+    return audited_host_fallback<"prod.dim_int", sig::prod__dim_int>(self, dim, keepdim,
                                                                           dtype);
 }
 
 Tensor amax_kernel(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim) {
     if (auto r = reduce_dims(self, dim, keepdim, RED_MAX, self.dtype())) return *r;
-    return cpu_fallback::Kernel<"amax", sig::amax>::call(self, dim, keepdim);
+    return audited_host_fallback<"amax", sig::amax>(self, dim, keepdim);
 }
 
 Tensor amin_kernel(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim) {
     if (auto r = reduce_dims(self, dim, keepdim, RED_MIN, self.dtype())) return *r;
-    return cpu_fallback::Kernel<"amin", sig::amin>::call(self, dim, keepdim);
+    return audited_host_fallback<"amin", sig::amin>(self, dim, keepdim);
 }
 
 Tensor any_kernel(const Tensor& self) {
     if (auto r = reduce_dims(self, {}, false, RED_ANY, DType::Bool)) return *r;
-    return cpu_fallback::Kernel<"any", sig::any>::call(self);
+    return audited_host_fallback<"any", sig::any>(self);
 }
 
 Tensor any_dim_kernel(const Tensor& self, int64_t dim, bool keepdim) {
     if (auto r = reduce_dims(self, {dim}, keepdim, RED_ANY, DType::Bool)) return *r;
-    return cpu_fallback::Kernel<"any.dim", sig::any__dim>::call(self, dim, keepdim);
+    return audited_host_fallback<"any.dim", sig::any__dim>(self, dim, keepdim);
 }
 
 Tensor any_dims_kernel(const Tensor& self, const std::optional<std::vector<int64_t>>& dim,
                        bool keepdim) {
     const std::vector<int64_t> d = dim.value_or(std::vector<int64_t>{});
     if (auto r = reduce_dims(self, d, keepdim, RED_ANY, DType::Bool)) return *r;
-    return cpu_fallback::Kernel<"any.dims", sig::any__dims>::call(self, dim, keepdim);
+    return audited_host_fallback<"any.dims", sig::any__dims>(self, dim, keepdim);
 }
 
 Tensor all_kernel(const Tensor& self) {
     if (auto r = reduce_dims(self, {}, false, RED_ALL, DType::Bool)) return *r;
-    return cpu_fallback::Kernel<"all", sig::all>::call(self);
+    return audited_host_fallback<"all", sig::all>(self);
 }
 
 Tensor all_dim_kernel(const Tensor& self, int64_t dim, bool keepdim) {
     if (auto r = reduce_dims(self, {dim}, keepdim, RED_ALL, DType::Bool)) return *r;
-    return cpu_fallback::Kernel<"all.dim", sig::all__dim>::call(self, dim, keepdim);
+    return audited_host_fallback<"all.dim", sig::all__dim>(self, dim, keepdim);
 }
 
 Tensor all_dims_kernel(const Tensor& self, const std::optional<std::vector<int64_t>>& dim,
                        bool keepdim) {
     const std::vector<int64_t> d = dim.value_or(std::vector<int64_t>{});
     if (auto r = reduce_dims(self, d, keepdim, RED_ALL, DType::Bool)) return *r;
-    return cpu_fallback::Kernel<"all.dims", sig::all__dims>::call(self, dim, keepdim);
+    return audited_host_fallback<"all.dims", sig::all__dims>(self, dim, keepdim);
 }
 
 // ---------------------------------------------------------------------------
@@ -340,25 +339,25 @@ std::optional<Tensor> softmax_native(const Tensor& self, int64_t dim, DType out_
 Tensor softmax_kernel(const Tensor& self, int64_t dim, DType dtype) {
     const DType out = dtype == DType::Undefined ? self.dtype() : dtype;
     if (auto r = softmax_native(self, dim, out, false)) return *r;
-    return cpu_fallback::Kernel<"softmax", sig::softmax>::call(self, dim, dtype);
+    return audited_host_fallback<"softmax", sig::softmax>(self, dim, dtype);
 }
 
 Tensor log_softmax_kernel(const Tensor& self, int64_t dim, DType dtype) {
     const DType out = dtype == DType::Undefined ? self.dtype() : dtype;
     if (auto r = softmax_native(self, dim, out, true)) return *r;
-    return cpu_fallback::Kernel<"log_softmax", sig::log_softmax>::call(self, dim, dtype);
+    return audited_host_fallback<"log_softmax", sig::log_softmax>(self, dim, dtype);
 }
 
 Tensor underscore_softmax_kernel(const Tensor& self, int64_t dim, bool half_to_float) {
     const DType out = half_to_float ? DType::Float32 : self.dtype();
     if (auto r = softmax_native(self, dim, out, false)) return *r;
-    return cpu_fallback::Kernel<"_softmax", sig::_softmax>::call(self, dim, half_to_float);
+    return audited_host_fallback<"_softmax", sig::_softmax>(self, dim, half_to_float);
 }
 
 Tensor underscore_log_softmax_kernel(const Tensor& self, int64_t dim, bool half_to_float) {
     const DType out = half_to_float ? DType::Float32 : self.dtype();
     if (auto r = softmax_native(self, dim, out, true)) return *r;
-    return cpu_fallback::Kernel<"_log_softmax", sig::_log_softmax>::call(self, dim, half_to_float);
+    return audited_host_fallback<"_log_softmax", sig::_log_softmax>(self, dim, half_to_float);
 }
 
 std::optional<std::tuple<Tensor, Tensor>> var_mean_native(const Tensor& self,
@@ -403,30 +402,30 @@ std::optional<std::tuple<Tensor, Tensor>> var_mean_native(const Tensor& self,
 
 Tensor var_kernel(const Tensor& self, int64_t correction) {
     if (auto r = var_mean_native(self, {}, correction, false)) return std::get<0>(*r);
-    return cpu_fallback::Kernel<"var", sig::var>::call(self, correction);
+    return audited_host_fallback<"var", sig::var>(self, correction);
 }
 
 Tensor var_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim, int64_t correction,
                       bool keepdim) {
     if (auto r = var_mean_native(self, dim, correction, keepdim)) return std::get<0>(*r);
-    return cpu_fallback::Kernel<"var.dim", sig::var__dim>::call(self, dim, correction, keepdim);
+    return audited_host_fallback<"var.dim", sig::var__dim>(self, dim, correction, keepdim);
 }
 
 std::tuple<Tensor, Tensor> var_mean_kernel(const Tensor& self, const std::vector<int64_t>& dim,
                                            bool unbiased, bool keepdim) {
     if (auto r = var_mean_native(self, dim, unbiased ? 1 : 0, keepdim)) return *r;
-    return cpu_fallback::Kernel<"var_mean", sig::var_mean>::call(self, dim, unbiased, keepdim);
+    return audited_host_fallback<"var_mean", sig::var_mean>(self, dim, unbiased, keepdim);
 }
 
 Tensor std_kernel(const Tensor& self, int64_t correction) {
     if (auto r = var_mean_native(self, {}, correction, false)) return std::get<0>(*r).sqrt();
-    return cpu_fallback::Kernel<"std", sig::std>::call(self, correction);
+    return audited_host_fallback<"std", sig::std>(self, correction);
 }
 
 Tensor std_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim, int64_t correction,
                       bool keepdim) {
     if (auto r = var_mean_native(self, dim, correction, keepdim)) return std::get<0>(*r).sqrt();
-    return cpu_fallback::Kernel<"std.dim", sig::std__dim>::call(self, dim, correction, keepdim);
+    return audited_host_fallback<"std.dim", sig::std__dim>(self, dim, correction, keepdim);
 }
 
 std::tuple<Tensor, Tensor> std_mean_kernel(const Tensor& self, const std::vector<int64_t>& dim,
@@ -434,7 +433,7 @@ std::tuple<Tensor, Tensor> std_mean_kernel(const Tensor& self, const std::vector
     if (auto r = var_mean_native(self, dim, unbiased ? 1 : 0, keepdim)) {
         return std::make_tuple(std::get<0>(*r).sqrt(), std::get<1>(*r));
     }
-    return cpu_fallback::Kernel<"std_mean", sig::std_mean>::call(self, dim, unbiased, keepdim);
+    return audited_host_fallback<"std_mean", sig::std_mean>(self, dim, unbiased, keepdim);
 }
 
 std::optional<Tensor> vector_norm_native(const Tensor& self, double p,
@@ -480,13 +479,13 @@ std::optional<Tensor> vector_norm_native(const Tensor& self, double p,
 
 Tensor norm_kernel(const Tensor& self, double p) {
     if (auto r = vector_norm_native(self, p, {}, false, std::nullopt)) return *r;
-    return cpu_fallback::Kernel<"norm", sig::norm>::call(self, p);
+    return audited_host_fallback<"norm", sig::norm>(self, p);
 }
 
 Tensor norm_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim, double p,
                        bool keepdim) {
     if (auto r = vector_norm_native(self, p, dim, keepdim, std::nullopt)) return *r;
-    return cpu_fallback::Kernel<"norm.dim", sig::norm__dim>::call(self, dim, p, keepdim);
+    return audited_host_fallback<"norm.dim", sig::norm__dim>(self, dim, p, keepdim);
 }
 
 Tensor linalg_vector_norm_kernel(const Tensor& self, const Scalar& ord,
@@ -494,14 +493,14 @@ Tensor linalg_vector_norm_kernel(const Tensor& self, const Scalar& ord,
                                  std::optional<DType> dtype) {
     const std::vector<int64_t> d = dim.value_or(std::vector<int64_t>{});
     if (auto r = vector_norm_native(self, ord.toDouble(), d, keepdim, dtype)) return *r;
-    return cpu_fallback::Kernel<"linalg_vector_norm", sig::linalg_vector_norm>::call(
+    return audited_host_fallback<"linalg_vector_norm", sig::linalg_vector_norm>(
         self, ord, dim, keepdim, dtype);
 }
 
 Tensor frobenius_norm_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim,
                                  bool keepdim) {
     if (auto r = vector_norm_native(self, 2.0, dim, keepdim, std::nullopt)) return *r;
-    return cpu_fallback::Kernel<"frobenius_norm.dim", sig::frobenius_norm__dim>::call(
+    return audited_host_fallback<"frobenius_norm.dim", sig::frobenius_norm__dim>(
         self, dim, keepdim);
 }
 
@@ -510,7 +509,7 @@ Tensor count_nonzero_kernel(const Tensor& self, const std::vector<int64_t>& dim)
         Tensor nz = to_dtype(self.ne(Scalar(0)), DType::Int64);
         if (auto r = reduce_dims(nz, dim, false, RED_SUM, DType::Int64)) return *r;
     }
-    return cpu_fallback::Kernel<"count_nonzero", sig::count_nonzero>::call(self, dim);
+    return audited_host_fallback<"count_nonzero", sig::count_nonzero>(self, dim);
 }
 
 } // namespace

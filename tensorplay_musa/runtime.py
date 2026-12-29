@@ -1,4 +1,4 @@
-"""``tensorplay.musa``: device management, streams, events, memory, graphs."""
+"""``tensorplay.musa``: device management, arch caps, streams, events, memory, graphs."""
 
 from __future__ import annotations
 
@@ -9,9 +9,28 @@ import json
 
 import tensorplay as tp
 
-from . import _library, amp
-from .amp import is_bf16_supported
-from .graph import Graph, MUSAGraph, graph, graph_pool_handle, make_graphed_callables
+from . import (
+    _library,
+    amp,
+    count_host_fallbacks,
+    forbid_host_fallbacks,
+    get_forbid_host_fallback,
+    get_host_fallback_count,
+    get_host_fallback_report,
+    reset_host_fallback_count,
+    set_forbid_host_fallback,
+    set_host_fallback_counting,
+)
+from .amp import is_bf16_supported, is_fp8_supported
+from .graph import (
+    Graph,
+    MUSAGraph,
+    MemPool,
+    graph,
+    graph_pool_handle,
+    is_current_stream_capturing,
+    make_graphed_callables,
+)
 from .random import (
     get_rng_state,
     get_rng_state_all,
@@ -34,15 +53,20 @@ from .streams import (
 )
 
 __all__ = [
+    "ArchCapabilities",
     "DeviceProperties",
     "Event",
     "Graph",
     "MUSAGraph",
+    "MemPool",
     "Stream",
     "StreamContext",
     "allow_tf32",
     "amp",
+    "caching_allocator_alloc",
+    "caching_allocator_delete",
     "can_device_access_peer",
+    "count_host_fallbacks",
     "current_device",
     "current_stream",
     "default_stream",
@@ -51,10 +75,18 @@ __all__ = [
     "empty_cache",
     "empty_host_cache",
     "enable_peer_access",
+    "flush_launches",
+    "forbid_host_fallbacks",
+    "get_allocator_backend",
     "get_allocator_settings",
+    "get_arch_capabilities",
     "get_device_capability",
     "get_device_name",
     "get_device_properties",
+    "get_forbid_host_fallback",
+    "get_host_fallback_count",
+    "get_host_fallback_report",
+    "get_per_process_memory_fraction",
     "get_rng_state",
     "get_rng_state_all",
     "graph",
@@ -62,8 +94,11 @@ __all__ = [
     "initial_seed",
     "is_available",
     "is_bf16_supported",
+    "is_current_stream_capturing",
+    "is_fp8_supported",
     "is_initialized",
     "is_pinned",
+    "is_tf32_supported",
     "is_vmm_supported",
     "make_graphed_callables",
     "manual_seed",
@@ -76,14 +111,19 @@ __all__ = [
     "memory_snapshot",
     "memory_stats",
     "memory_summary",
+    "musa_backend",
     "pin_memory",
     "record_stream",
+    "reset_accumulated_memory_stats",
+    "reset_host_fallback_count",
     "reset_peak_memory_stats",
     "seed",
     "seed_all",
     "set_allocator_settings",
     "set_allow_tf32",
     "set_device",
+    "set_forbid_host_fallback",
+    "set_host_fallback_counting",
     "set_per_process_memory_fraction",
     "set_rng_state",
     "set_rng_state_all",
@@ -108,6 +148,24 @@ class DeviceProperties:
     clock_rate: int
     memory_clock_rate: int
     memory_bus_width: int
+
+
+@dataclasses.dataclass(frozen=True)
+class ArchCapabilities:
+    """First-class MUSA hardware architecture capabilities (mp_22 vs mp_31/mp_32)."""
+
+    arch_code: int
+    warp_size: int
+    has_bf16: bool
+    has_tf32: bool
+    has_fp8: bool
+    has_tme: bool
+    has_sqmma: bool
+    has_vmm: bool
+
+    @property
+    def arch_name(self) -> str:
+        return f"mp_{self.arch_code}"
 
 
 def is_available() -> bool:
@@ -161,7 +219,9 @@ def get_device_properties(device=None) -> DeviceProperties:
     rc = _library().tp_musa_device_properties(idx, name_buf, 256, vals)
     if rc != 0:
         msg = _library().tp_musa_last_error()
-        raise RuntimeError(msg.decode("utf-8", "replace") if msg else "device_properties failed")
+        raise RuntimeError(
+            msg.decode("utf-8", "replace") if msg else "device_properties failed"
+        )
     return DeviceProperties(
         name=name_buf.value.decode("utf-8", "replace"),
         major=int(vals[0]),
@@ -179,6 +239,28 @@ def get_device_properties(device=None) -> DeviceProperties:
     )
 
 
+def get_arch_capabilities(device=None) -> ArchCapabilities:
+    """Query structured MUSA arch capabilities (``mp_22`` vs ``mp_31``/``mp_32``)."""
+    idx = _index(device)
+    vals = (ctypes.c_int64 * 8)()
+    rc = _library().tp_musa_arch_caps(idx, vals)
+    if rc != 0:
+        msg = _library().tp_musa_last_error()
+        raise RuntimeError(
+            msg.decode("utf-8", "replace") if msg else "arch_caps failed"
+        )
+    return ArchCapabilities(
+        arch_code=int(vals[0]),
+        warp_size=int(vals[1]),
+        has_bf16=bool(vals[2]),
+        has_tf32=bool(vals[3]),
+        has_fp8=bool(vals[4]),
+        has_tme=bool(vals[5]),
+        has_sqmma=bool(vals[6]),
+        has_vmm=bool(vals[7]),
+    )
+
+
 def get_device_name(device=None) -> str:
     return get_device_properties(device).name
 
@@ -188,15 +270,25 @@ def get_device_capability(device=None) -> tuple[int, int]:
     return (p.major, p.minor)
 
 
+def is_tf32_supported(device=None) -> bool:
+    if not is_available():
+        return False
+    return get_arch_capabilities(device).has_tf32
+
+
 def can_device_access_peer(device, peer_device) -> bool:
-    return bool(_library().tp_musa_can_device_access_peer(_index(device), _index(peer_device)))
+    return bool(
+        _library().tp_musa_can_device_access_peer(_index(device), _index(peer_device))
+    )
 
 
 def enable_peer_access(device, peer_device) -> None:
     rc = _library().tp_musa_enable_peer_access(_index(device), _index(peer_device))
     if rc != 0:
         msg = _library().tp_musa_last_error()
-        raise RuntimeError(msg.decode("utf-8", "replace") if msg else "enable_peer_access failed")
+        raise RuntimeError(
+            msg.decode("utf-8", "replace") if msg else "enable_peer_access failed"
+        )
 
 
 def allow_tf32() -> bool:
@@ -246,6 +338,10 @@ def reset_peak_memory_stats(device=None) -> None:
     _library().tp_musa_reset_peak_memory_stats(_index(device))
 
 
+def reset_accumulated_memory_stats(device=None) -> None:
+    _library().tp_musa_reset_peak_memory_stats(_index(device))
+
+
 def empty_cache() -> None:
     """Return cached, unused device memory to the driver."""
     _library().tp_musa_empty_cache()
@@ -260,7 +356,45 @@ def set_per_process_memory_fraction(fraction: float, device=None) -> None:
     rc = _library().tp_musa_set_memory_fraction(_index(device), float(fraction))
     if rc != 0:
         msg = _library().tp_musa_last_error()
-        raise RuntimeError(msg.decode("utf-8", "replace") if msg else "set_memory_fraction failed")
+        raise RuntimeError(
+            msg.decode("utf-8", "replace") if msg else "set_memory_fraction failed"
+        )
+
+
+def get_per_process_memory_fraction(device=None) -> float:
+    return float(_library().tp_musa_get_memory_fraction(_index(device)))
+
+
+def get_allocator_backend() -> str:
+    """Return ``'native_vmm'`` when expandable segments are active, else ``'native'``."""
+    return "native_vmm" if _library().tp_musa_get_expandable_segments() else "native"
+
+
+def caching_allocator_alloc(size: int, device=None, stream=None) -> int:
+    """Allocate a raw caching-allocator block via ``tp_musa_raw_alloc``."""
+    del stream
+    nbytes = int(size)
+    if nbytes <= 0:
+        return 0
+    ptr = _library().tp_musa_raw_alloc(ctypes.c_size_t(nbytes), _index(device))
+    if not ptr:
+        msg = _library().tp_musa_last_error()
+        raise RuntimeError(
+            msg.decode("utf-8", "replace") if msg else "caching_allocator_alloc failed"
+        )
+    return int(ptr)
+
+
+def caching_allocator_delete(pointer: int) -> None:
+    """Release a raw block returned by :func:`caching_allocator_alloc`."""
+    addr = int(pointer)
+    if addr:
+        _library().tp_musa_raw_delete(ctypes.c_void_p(addr))
+
+
+def flush_launches(device=None) -> None:
+    """Flush any pending MUSA work launches on ``device``."""
+    _library().tp_musa_flush_launches(_index(device))
 
 
 def memory_snapshot(device=None) -> dict:
@@ -274,8 +408,10 @@ def memory_summary(device=None) -> str:
     mib = 1024.0 * 1024.0
     lines = [
         f"|=== MUSA Memory Summary (device {idx}) ===|",
-        f"  Allocated:      {st['allocated_bytes'] / mib:10.2f} MiB (peak {st['peak_allocated_bytes'] / mib:.2f} MiB)",
-        f"  Reserved:       {st['reserved_bytes'] / mib:10.2f} MiB (peak {st['peak_reserved_bytes'] / mib:.2f} MiB)",
+        f"  Allocated:      {st['allocated_bytes'] / mib:10.2f} MiB "
+        f"(peak {st['peak_allocated_bytes'] / mib:.2f} MiB)",
+        f"  Reserved:       {st['reserved_bytes'] / mib:10.2f} MiB "
+        f"(peak {st['peak_reserved_bytes'] / mib:.2f} MiB)",
         f"  Active:         {st['active_bytes'] / mib:10.2f} MiB",
         f"  Inactive split: {st['inactive_split_bytes'] / mib:10.2f} MiB",
         f"  Segments/Blks:  {st['segment_count']} / {st['block_count']}",
@@ -284,11 +420,19 @@ def memory_summary(device=None) -> str:
     return "\n".join(lines)
 
 
-def record_stream(tensor: tp.Tensor, s: Stream) -> None:
-    """Mark ``tensor``'s storage as used on ``s`` to prevent premature reuse."""
+def record_stream(tensor: tp.Tensor, s: Stream | None = None) -> None:
+    """Mark ``tensor``'s base storage as used on ``s`` to prevent premature reuse."""
+    if tensor.device.type != "musa":
+        raise TypeError(
+            f"record_stream() expects a musa tensor, got {tensor.device.type}"
+        )
+    target = current_stream(tensor.device) if s is None else s
     ptr = int(tensor.data_ptr())
     if ptr:
-        _library().tp_musa_record_stream(ctypes.c_size_t(ptr), ctypes.c_void_p(s.musa_stream))
+        base = ptr - int(tensor.storage_offset()) * int(tensor.element_size())
+        _library().tp_musa_record_stream(
+            ctypes.c_size_t(base), ctypes.c_void_p(target.musa_stream)
+        )
 
 
 def is_pinned(tensor: tp.Tensor) -> bool:
@@ -326,78 +470,63 @@ def get_allocator_settings() -> dict:
     }
 
 
-class _NvtxNamespace:
-    """MUSA NVTX/MUPTI range annotation helpers (`tp.musa.nvtx`)."""
-
-    @staticmethod
-    def range_push(msg: str) -> int:
-        return 0
-
-    @staticmethod
-    def range_pop() -> int:
-        return 0
-
-    @staticmethod
-    def mark(msg: str) -> None:
-        return None
-
-    @staticmethod
-    @contextlib.contextmanager
-    def range(msg: str):
-        _NvtxNamespace.range_push(msg)
-        try:
-            yield
-        finally:
-            _NvtxNamespace.range_pop()
-
-
-nvtx = _NvtxNamespace()
-
-
 class _MusaMatmulBackend:
-    allow_tf32: bool = True
+    """``tp.backends.musa.matmul`` live C++ TF32 control."""
+
+    @property
+    def allow_tf32(self) -> bool:
+        return bool(_library().tp_musa_allow_tf32_blas())
+
+    @allow_tf32.setter
+    def allow_tf32(self, enabled: bool) -> None:
+        _library().tp_musa_set_allow_tf32_blas(1 if enabled else 0)
 
 
 class _MusaMudnnBackend:
-    allow_tf32: bool = True
+    """``tp.backends.musa.mudnn`` live C++ TF32 control."""
+
+    @property
+    def allow_tf32(self) -> bool:
+        return bool(_library().tp_musa_allow_tf32_dnn())
+
+    @allow_tf32.setter
+    def allow_tf32(self, enabled: bool) -> None:
+        _library().tp_musa_set_allow_tf32_dnn(1 if enabled else 0)
 
 
 class _MusaBackendNamespace:
-    """Compatibility namespace for `tp.backends.musa`."""
+    """Live C++-backed namespace mounted at ``tp.backends.musa``."""
 
     matmul = _MusaMatmulBackend()
     mudnn = _MusaMudnnBackend()
-    _flash_sdp: bool = True
-    _mem_efficient_sdp: bool = True
-    _math_sdp: bool = True
 
     @staticmethod
     def is_built() -> bool:
         return True
 
-    @classmethod
-    def flash_sdp_enabled(cls) -> bool:
-        return cls._flash_sdp
+    @staticmethod
+    def flash_sdp_enabled() -> bool:
+        return bool(_library().tp_musa_flash_sdp_enabled())
 
-    @classmethod
-    def enable_flash_sdp(cls, enabled: bool) -> None:
-        cls._flash_sdp = bool(enabled)
+    @staticmethod
+    def enable_flash_sdp(enabled: bool) -> None:
+        _library().tp_musa_set_flash_sdp_enabled(1 if enabled else 0)
 
-    @classmethod
-    def mem_efficient_sdp_enabled(cls) -> bool:
-        return cls._mem_efficient_sdp
+    @staticmethod
+    def mem_efficient_sdp_enabled() -> bool:
+        return bool(_library().tp_musa_mem_efficient_sdp_enabled())
 
-    @classmethod
-    def enable_mem_efficient_sdp(cls, enabled: bool) -> None:
-        cls._mem_efficient_sdp = bool(enabled)
+    @staticmethod
+    def enable_mem_efficient_sdp(enabled: bool) -> None:
+        _library().tp_musa_set_mem_efficient_sdp_enabled(1 if enabled else 0)
 
-    @classmethod
-    def math_sdp_enabled(cls) -> bool:
-        return cls._math_sdp
+    @staticmethod
+    def math_sdp_enabled() -> bool:
+        return bool(_library().tp_musa_math_sdp_enabled())
 
-    @classmethod
-    def enable_math_sdp(cls, enabled: bool) -> None:
-        cls._math_sdp = bool(enabled)
+    @staticmethod
+    def enable_math_sdp(enabled: bool) -> None:
+        _library().tp_musa_set_math_sdp_enabled(1 if enabled else 0)
 
 
 musa_backend = _MusaBackendNamespace()

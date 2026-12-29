@@ -1,49 +1,66 @@
-# Installation
+# Installation & Build Acceleration
 
 ## Requirements
 
-- TensorPlay (`pip install tensorplay`);
-- the **MUSA SDK**, version 5.2 or newer, under `MUSA_HOME` (default
-  `/usr/local/musa`);
-- a host C++ compiler and `mcc`.
+- TensorPlay (`>= 1.5.0a0`), MUSA SDK (`>= 5.2`, under `MUSA_HOME`, default
+  `/usr/local/musa`), `mcc`, CMake `>= 3.23`, Ninja, and a C++20 compiler
+  (`g++` or `clang++`).
+- Recommended build accelerators: `ccache` and a fast linker (`mold` > `lld` >
+  `gold`).
 
-## Install
+## CMake Presets
+
+`CMakePresets.json` configures Ninja, `ccache`, fast linkers (`mold` > `lld` >
+`gold`), and target architecture pruning out of the box:
+
+| Preset | Purpose | Archs | Key Flags |
+| :--- | :--- | :--- | :--- |
+| `musa-dev-mp31` | Fast MTT S5000 dev loop | `mp_31` | Single arch, `-O1`, `ccache` |
+| `musa-dev-mp22` | Fast MTT S4000 dev loop | `mp_22` | Single arch, `-O1`, `ccache` |
+| `musa-release` | Production multi-arch fatbin | `mp_22;mp_31` | `-O3`, `--offload-compress`, Unity |
+
+```bash
+# Real MUSA hardware dev build (MTT S5000)
+cmake --preset musa-dev-mp31
+cmake --build --preset musa-dev-mp31
+
+# Production multi-arch release build
+cmake --preset musa-release
+cmake --build --preset musa-release
+```
+
+## Python Installation
 
 ```bash
 pip install tensorplay
-pip install .
+pip install --no-build-isolation -e .
 ```
 
-Native C++ and `.mu` device kernels compile against the installed SDK on first
-import and are cached under `~/.cache/tensorplay_extensions`.
+Build a wheel with `scikit-build-core`:
 
-## Build knobs
+```bash
+pip wheel --no-build-isolation --no-deps .
+```
+
+## Key Environment Variables
 
 | Variable | Meaning |
-| --- | --- |
-| `TP_MUSA_ARCH_LIST` | architectures to build for, for example `22` for MTT S4000, `22;31` for two different cards |
-| `MAX_JOBS` | parallel compile jobs |
-| `TP_MUSA_MCC` | path to the `mcc` compiler when it is not on `PATH` |
+| :--- | :--- |
+| `MUSA_HOME` | MUSA SDK prefix (default `/usr/local/musa`) |
+| `TP_MUSA_ARCH_LIST` | Semicolon-separated target archs (`22` for S4000, `31` for S5000, `22;31` for both) |
+| `TP_MUSA_ALLOC_CONF` | Allocator config, e.g. `expandable_segments:True` for MUSA VMM segments |
+| `TP_MUSA_FORBID_HOST_FALLBACK` | Set `1` to raise immediately on any host fallback |
+| `TP_MUSA_CUSTOM_OPS` | Colon-separated list of prebuilt `.so` custom op libraries (`RTLD_GLOBAL`) |
+| `MAX_JOBS` | Parallel build jobs (forwarded to `CMAKE_BUILD_PARALLEL_LEVEL`) |
 
-## Verify
+## Build Engineering Tools (`tools/`)
 
-```python
-import tensorplay as tp
-import tensorplay_musa
-
-tensorplay_musa.load()
-print(tp.musa.get_device_properties(0))
-a = tp.randn(2, 3, device="musa")
-print(a.abs().sum().cpu().item())
-```
-
-`tp.musa.is_bf16_supported()` reports whether the card computes bfloat16
-natively; `tp.musa.get_device_capability()` returns the compute capability the
-build targeted.
-
-## Allocator
-
-`TP_MUSA_ALLOC_CONF=expandable_segments:True` switches the caching allocator to
-MUSA VMM segments, which grow instead of being reallocated when a workload's
-peak moves. The same switch is available at run time through
-`set_allocator_settings(expandable_segments=True)`.
+- `python tools/musify/musify.py --input-root <src> --output-dir <dst> --incremental`: content-hash
+  incremental CUDA-to-MUSA source staging (`--check-determinism` verifies byte-identical output) that never dirties unchanged mtimes.
+- `python tools/check_depfiles.py build/<preset>`: verifies 0 frozen Ninja objects.
+- `python tools/check_symbol_contract.py`: verifies C ABI exports against Python
+  `ctypes` bindings and `MusaKernels.h`.
+- `python tools/bench_build.py`: measures cold, warm no-op, 1-file edit, and
+  `ccache` hit timings.
+- `source tools/musa_env.sh`: exports recommended `CCACHE_*` and parallel job
+  settings.

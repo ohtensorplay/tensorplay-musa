@@ -85,13 +85,23 @@ void device_to_device(Tensor& dst, const Tensor& src) {
     const int dst_index = index_of(dst.device());
     const int src_index = index_of(src.device());
     if (src_index != dst_index) {
-        if (dst.is_contiguous() && src.is_contiguous() && dst.dtype() == src.dtype() &&
-            dst.sizes().vec() == src.sizes().vec()) {
-            copy_peer_to_peer(dst.data_ptr(), dst_index, src.data_ptr(), src_index,
-                              static_cast<size_t>(dst.numel()) * elementSize(dst.dtype()));
+        Tensor src_ready = src;
+        if (src_ready.sizes().vec() != dst.sizes().vec()) {
+            src_ready = src_ready.expand(dst.sizes().vec());
+        }
+        if (src_ready.dtype() != dst.dtype()) {
+            src_ready = to_dtype(src_ready, dst.dtype());
+        }
+        src_ready = contiguous_on_device(src_ready);
+        const size_t nbytes = static_cast<size_t>(dst.numel()) * elementSize(dst.dtype());
+        if (dst.is_contiguous()) {
+            copy_peer_to_peer(dst.data_ptr(), dst_index, src_ready.data_ptr(), src_index, nbytes);
             return;
         }
-        host_to_device(dst, to_host_dense(src), false);
+        Tensor dst_staging = empty_on(dst.sizes().vec(), dst.dtype(), dst_index);
+        copy_peer_to_peer(dst_staging.data_ptr(), dst_index, src_ready.data_ptr(), src_index,
+                          nbytes);
+        strided_copy(dst, dst_staging);
         return;
     }
     Tensor source = src;

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import sys
+import threading
 
 import tensorplay as tp
 
@@ -14,10 +15,28 @@ from .streams import Stream, current_stream, stream as stream_context
 __all__ = [
     "Graph",
     "MUSAGraph",
+    "MemPool",
     "graph",
     "graph_pool_handle",
+    "is_current_stream_capturing",
     "make_graphed_callables",
 ]
+
+_CAPTURE_TLS = threading.local()
+
+
+def _capture_counts() -> dict[int, int]:
+    counts = getattr(_CAPTURE_TLS, "counts", None)
+    if counts is None:
+        counts = {}
+        _CAPTURE_TLS.counts = counts
+    return counts
+
+
+def is_current_stream_capturing(device=None) -> bool:
+    """Return True if a MUSA graph capture is currently active on this thread."""
+    idx = _resolve_device_index(device)
+    return _capture_counts().get(idx, 0) > 0
 
 _CAPTURE_MODES = {
     "global": 0,
@@ -34,8 +53,21 @@ def _check(status: int) -> None:
     raise RuntimeError(text or "MUSA graph operation failed")
 
 
+def _resolve_device_index(device=None) -> int:
+    if device is None:
+        return int(tp._C._privateuse1_current_device())
+    if isinstance(device, int):
+        return device
+    idx = tp.device(device).index
+    return (
+        int(tp._C._privateuse1_current_device())
+        if idx is None or idx < 0
+        else int(idx)
+    )
+
+
 def graph_pool_handle() -> tuple[int, int]:
-    """Return an opaque handle identifying a shareable private graph memory pool."""
+    """Return an opaque ``(0, pool_id)`` handle for a shareable private graph pool."""
     pool_id = int(_library().tp_musa_graph_pool_handle())
     return (0, pool_id)
 
@@ -43,13 +75,56 @@ def graph_pool_handle() -> tuple[int, int]:
 def _pool_id(pool) -> int:
     if pool is None:
         return 0
+    if isinstance(pool, MemPool):
+        return int(pool.id[1])
+    if isinstance(pool, MUSAGraph):
+        return int(pool.pool()[1])
     if isinstance(pool, tuple):
         return int(pool[1])
+    pool_fn = getattr(pool, "pool", None)
+    if callable(pool_fn):
+        return _pool_id(pool_fn())
     return int(pool)
 
 
+class MemPool:
+    """Private memory pool isolated from the default MUSA caching allocator pool."""
+
+    def __init__(
+        self,
+        allocator=None,
+        use_on_oom: bool = False,
+        no_split: bool = False,
+        device=None,
+    ) -> None:
+        self._allocator = allocator
+        self._use_on_oom = bool(use_on_oom)
+        self._no_split = bool(no_split)
+        self._device = _resolve_device_index(device)
+        self._pool_id = int(_library().tp_musa_graph_pool_handle())
+
+    @property
+    def id(self) -> tuple[int, int]:
+        return (0, self._pool_id)
+
+    @property
+    def allocator(self):
+        return self._allocator
+
+    def use_count(self) -> int:
+        return int(
+            _library().tp_musa_graph_pool_use_count(self._device, self._pool_id)
+        )
+
+    def __repr__(self) -> str:
+        return f"<tensorplay.musa.MemPool id={self._pool_id} device=musa:{self._device}>"
+
+
 class MUSAGraph:
-    """An independent captured sequence of MUSA work that replays in one launch."""
+    """An independent captured sequence of MUSA work that replays in one launch.
+
+    Compatible with both ``tp.musa.MUSAGraph`` and ``tp.accelerator.Graph``.
+    """
 
     def __init__(self) -> None:
         handle = _library().tp_musa_graph_create()
@@ -58,6 +133,7 @@ class MUSAGraph:
         self._handle = int(handle)
         self._outputs = None
         self._capture_stream: Stream | None = None
+        self._capturing_device: int | None = None
 
     @property
     def ready(self) -> bool:
@@ -71,11 +147,19 @@ class MUSAGraph:
     def capture_begin(
         self,
         pool=None,
-        capture_error_mode: str = "relaxed",
+        capture_error_mode: str = "thread_local",
+        stream: Stream | None = None,
+        *,
         capture_stream: Stream | None = None,
     ) -> None:
-        mode = _CAPTURE_MODES.get(capture_error_mode, 2)
-        s = capture_stream if capture_stream is not None else current_stream()
+        if capture_error_mode not in _CAPTURE_MODES:
+            raise ValueError(
+                f"invalid capture_error_mode {capture_error_mode!r}; "
+                f"expected one of {sorted(_CAPTURE_MODES)}"
+            )
+        mode = _CAPTURE_MODES[capture_error_mode]
+        target_stream = stream if stream is not None else capture_stream
+        s = target_stream if target_stream is not None else current_stream()
         self._capture_stream = s
         _check(
             _library().tp_musa_graph_capture_begin(
@@ -86,15 +170,37 @@ class MUSAGraph:
                 int(mode),
             )
         )
+        self._capturing_device = s.device_index
+        counts = _capture_counts()
+        counts[s.device_index] = counts.get(s.device_index, 0) + 1
+
+    def _clear_capturing_flag(self) -> None:
+        dev = getattr(self, "_capturing_device", None)
+        if dev is not None:
+            self._capturing_device = None
+            counts = _capture_counts()
+            cur = counts.get(dev, 0)
+            if cur <= 1:
+                counts.pop(dev, None)
+            else:
+                counts[dev] = cur - 1
 
     def capture_end(self) -> None:
-        _check(_library().tp_musa_graph_capture_end(ctypes.c_void_p(self._handle)))
+        try:
+            _check(_library().tp_musa_graph_capture_end(ctypes.c_void_p(self._handle)))
+        finally:
+            self._clear_capturing_flag()
+
+    def instantiate(self) -> None:
+        """Verify the captured executable is ready (eagerly instantiated at ``capture_end``)."""
+        if not self.ready:
+            raise RuntimeError("MUSAGraph.instantiate() called before capture_end()")
 
     def capture(self, body, pool=None, capture_stream: Stream | None = None):
         """Record one execution of ``body`` and return its outputs."""
         s = capture_stream if capture_stream is not None else current_stream()
         s.synchronize()
-        self.capture_begin(pool=pool, capture_stream=s)
+        self.capture_begin(pool=pool, stream=s)
         try:
             with stream_context(s):
                 outputs = body()
@@ -109,10 +215,16 @@ class MUSAGraph:
         self._outputs = outputs
         return outputs
 
-    def replay(self, replay_stream: Stream | None = None) -> None:
+    def replay(
+        self,
+        stream: Stream | None = None,
+        *,
+        replay_stream: Stream | None = None,
+    ) -> None:
         if not self.ready:
             raise RuntimeError("nothing has been recorded yet")
-        s = replay_stream if replay_stream is not None else current_stream()
+        target = stream if stream is not None else replay_stream
+        s = target if target is not None else current_stream()
         _check(
             _library().tp_musa_graph_replay(
                 ctypes.c_void_p(self._handle),
@@ -121,6 +233,7 @@ class MUSAGraph:
         )
 
     def reset(self) -> None:
+        self._clear_capturing_flag()
         _check(_library().tp_musa_graph_reset(ctypes.c_void_p(self._handle)))
         self._outputs = None
         self._capture_stream = None
@@ -132,6 +245,7 @@ class MUSAGraph:
         return int(out[0]), int(out[1])
 
     def _abandon(self) -> None:
+        self._clear_capturing_flag()
         try:
             _library().tp_musa_graph_reset(ctypes.c_void_p(self._handle))
         except Exception:
@@ -140,18 +254,19 @@ class MUSAGraph:
         self._capture_stream = None
 
     def __del__(self) -> None:
+        handle = getattr(self, "_handle", 0)
+        if not handle:
+            return
+        self._handle = 0
         if sys is None or sys.is_finalizing():
             return
-        handle = getattr(self, "_handle", 0)
-        if handle:
-            try:
-                _library().tp_musa_graph_destroy(ctypes.c_void_p(handle))
-            except Exception:
-                pass
-            self._handle = 0
+        try:
+            _library().tp_musa_graph_destroy(ctypes.c_void_p(handle))
+        except Exception:
+            pass
 
 
-# Backward-compatible alias.
+# Alias required so ``tp.accelerator.Graph()`` resolves automatically on MUSA.
 Graph = MUSAGraph
 
 
@@ -160,7 +275,7 @@ def graph(
     musa_graph: MUSAGraph,
     pool=None,
     stream: Stream | None = None,
-    capture_error_mode: str = "relaxed",
+    capture_error_mode: str = "thread_local",
 ):
     """Context manager capturing MUSA work into ``musa_graph``."""
     capture_stream = stream if stream is not None else Stream()
@@ -170,7 +285,7 @@ def graph(
         musa_graph.capture_begin(
             pool=pool,
             capture_error_mode=capture_error_mode,
-            capture_stream=capture_stream,
+            stream=capture_stream,
         )
         try:
             yield
@@ -187,11 +302,7 @@ def make_graphed_callables(
     num_warmup_iters: int = 3,
     pool=None,
 ):
-    """Capture one or a tuple of forward callables into MUSA graphs.
-
-    Returns graphed wrapper(s) that copy new inputs into static buffers,
-    replay the captured graph, and return the static output buffer(s).
-    """
+    """Capture one or a tuple of forward callables into MUSA graphs."""
     just_one = not isinstance(callables, tuple)
     funcs = (callables,) if just_one else callables
     args_list = (sample_args,) if just_one else sample_args
@@ -199,7 +310,9 @@ def make_graphed_callables(
 
     wrapped = []
     for fn, args in zip(funcs, args_list):
-        static_args = tuple(a.detach().clone() if isinstance(a, tp.Tensor) else a for a in args)
+        static_args = tuple(
+            a.detach().clone() if isinstance(a, tp.Tensor) else a for a in args
+        )
         s = Stream()
         s.wait_stream(current_stream())
         with stream_context(s):

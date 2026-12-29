@@ -15,7 +15,6 @@
 #include <tuple>
 #include <vector>
 
-#include "CpuFallback.h"
 #include "Dispatcher.h"
 #include "LocalDispatchKeySet.h"
 #include "MusaKernels.h"
@@ -345,7 +344,8 @@ std::vector<int64_t> range(int64_t begin, int64_t end) {
 }
 
 bool normalized_shape_ok(const Tensor& input, const std::vector<int64_t>& normalized_shape) {
-    if (normalized_shape.empty() || normalized_shape.size() > input.dim()) return false;
+    if (normalized_shape.empty() ||
+        static_cast<int64_t>(normalized_shape.size()) > input.dim()) return false;
     const int64_t axis = input.dim() - static_cast<int64_t>(normalized_shape.size());
     for (size_t i = 0; i < normalized_shape.size(); ++i) {
         if (input.size(axis + static_cast<int64_t>(i)) != normalized_shape[i]) return false;
@@ -538,7 +538,7 @@ Tensor layer_norm_kernel(const Tensor& input, const std::vector<int64_t>& normal
     if (auto r = layer_norm_forward(input, normalized_shape, weight, bias, eps)) {
         return std::get<0>(*r);
     }
-    return cpu_fallback::Kernel<"layer_norm", sig::layer_norm>::call(input, normalized_shape,
+    return audited_host_fallback<"layer_norm", sig::layer_norm>(input, normalized_shape,
                                                                      weight, bias, eps);
 }
 
@@ -546,7 +546,7 @@ std::tuple<Tensor, Tensor, Tensor> native_layer_norm_kernel(
     const Tensor& input, const std::vector<int64_t>& normalized_shape,
     const std::optional<Tensor>& weight, const std::optional<Tensor>& bias, double eps) {
     if (auto r = layer_norm_forward(input, normalized_shape, weight, bias, eps)) return *r;
-    return cpu_fallback::Kernel<"native_layer_norm", sig::native_layer_norm>::call(
+    return audited_host_fallback<"native_layer_norm", sig::native_layer_norm>(
         input, normalized_shape, weight, bias, eps);
 }
 
@@ -558,8 +558,8 @@ std::tuple<Tensor, Tensor, Tensor> native_layer_norm_backward_kernel(
                                      bias, 0.0, &output_mask, true)) {
         return *r;
     }
-    return cpu_fallback::Kernel<"native_layer_norm_backward",
-                                sig::native_layer_norm_backward>::call(
+    return audited_host_fallback<"native_layer_norm_backward",
+                                sig::native_layer_norm_backward>(
         grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask);
 }
 
@@ -570,7 +570,7 @@ std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_kernel(
                                      bias, eps, nullptr, false)) {
         return *r;
     }
-    return cpu_fallback::Kernel<"layer_norm_backward", sig::layer_norm_backward>::call(
+    return audited_host_fallback<"layer_norm_backward", sig::layer_norm_backward>(
         grad_out, input, normalized_shape, weight, bias, eps);
 }
 
@@ -738,7 +738,7 @@ Tensor group_norm_kernel(const Tensor& input, int64_t num_groups,
     if (auto r = group_norm_forward(input, num_groups, weight, bias, eps, false)) {
         return std::get<0>(*r);
     }
-    return cpu_fallback::Kernel<"group_norm", sig::group_norm>::call(input, num_groups, weight,
+    return audited_host_fallback<"group_norm", sig::group_norm>(input, num_groups, weight,
                                                                     bias, eps);
 }
 
@@ -749,7 +749,7 @@ std::tuple<Tensor, Tensor, Tensor> native_group_norm_kernel(
     if (N == input.size(0) && C == input.size(1) && HxW > 0 && group_dims_ok(input, group, &d)) {
         if (auto r = group_norm_forward(input, group, weight, bias, eps, true)) return *r;
     }
-    return cpu_fallback::Kernel<"native_group_norm", sig::native_group_norm>::call(
+    return audited_host_fallback<"native_group_norm", sig::native_group_norm>(
         input, weight, bias, N, C, HxW, group, eps);
 }
 
@@ -764,8 +764,8 @@ std::tuple<Tensor, Tensor, Tensor> native_group_norm_backward_kernel(
             return *r;
         }
     }
-    return cpu_fallback::Kernel<"native_group_norm_backward",
-                                sig::native_group_norm_backward>::call(
+    return audited_host_fallback<"native_group_norm_backward",
+                                sig::native_group_norm_backward>(
         grad_out, input, mean, rstd, weight, N, C, HxW, group, output_mask);
 }
 
@@ -776,7 +776,7 @@ std::tuple<Tensor, Tensor, Tensor> group_norm_backward_kernel(
                                      nullptr, nullptr)) {
         return *r;
     }
-    return cpu_fallback::Kernel<"group_norm_backward", sig::group_norm_backward>::call(
+    return audited_host_fallback<"group_norm_backward", sig::group_norm_backward>(
         grad_out, input, num_groups, weight, bias, eps);
 }
 
@@ -788,7 +788,7 @@ Tensor instance_norm_kernel(const Tensor& input, const std::optional<Tensor>& we
                             const std::optional<Tensor>& running_var, bool use_input_stats,
                             double momentum, double eps) {
     if (!input.device().is_privateuse1()) {
-        return cpu_fallback::Kernel<"instance_norm", sig::instance_norm>::call(
+        return audited_host_fallback<"instance_norm", sig::instance_norm>(
             input, weight, bias, running_mean, running_var, use_input_stats, momentum, eps);
     }
     const int index = index_of(input.device());
@@ -800,7 +800,7 @@ Tensor instance_norm_kernel(const Tensor& input, const std::optional<Tensor>& we
         (!use_input_stats && !(has_rm && has_rv)) ||
         !param_ok(weight, c, index, input.dtype()) ||
         !param_ok(bias, c, index, input.dtype())) {
-        return cpu_fallback::Kernel<"instance_norm", sig::instance_norm>::call(
+        return audited_host_fallback<"instance_norm", sig::instance_norm>(
             input, weight, bias, running_mean, running_var, use_input_stats, momentum, eps);
     }
 
@@ -815,7 +815,7 @@ Tensor instance_norm_kernel(const Tensor& input, const std::optional<Tensor>& we
     auto out = batch_norm_forward(reshaped, weight_r, bias_r, rm_r, rv_r, use_input_stats,
                                   momentum, eps);
     if (!out) {
-        return cpu_fallback::Kernel<"instance_norm", sig::instance_norm>::call(
+        return audited_host_fallback<"instance_norm", sig::instance_norm>(
             input, weight, bias, running_mean, running_var, use_input_stats, momentum, eps);
     }
 
@@ -836,7 +836,7 @@ std::tuple<Tensor, Tensor, Tensor> instance_norm_backward_kernel(
     const std::optional<Tensor>& bias, const std::optional<Tensor>& running_mean,
     const std::optional<Tensor>& running_var, bool use_input_stats, double eps) {
     if (!input.device().is_privateuse1() || !grad_out.device().is_privateuse1()) {
-        return cpu_fallback::Kernel<"instance_norm_backward", sig::instance_norm_backward>::call(
+        return audited_host_fallback<"instance_norm_backward", sig::instance_norm_backward>(
             grad_out, input, weight, bias, running_mean, running_var, use_input_stats, eps);
     }
     const int index = index_of(input.device());
@@ -845,7 +845,7 @@ std::tuple<Tensor, Tensor, Tensor> instance_norm_backward_kernel(
         !native_float(grad_out.dtype(), index) ||
         !param_ok(weight, c, index, input.dtype()) ||
         !param_ok(bias, c, index, input.dtype())) {
-        return cpu_fallback::Kernel<"instance_norm_backward", sig::instance_norm_backward>::call(
+        return audited_host_fallback<"instance_norm_backward", sig::instance_norm_backward>(
             grad_out, input, weight, bias, running_mean, running_var, use_input_stats, eps);
     }
     if (use_input_stats) {
@@ -857,7 +857,7 @@ std::tuple<Tensor, Tensor, Tensor> instance_norm_backward_kernel(
                                             std::nullopt, std::nullopt, false, eps, nullptr)) {
         return *r;
     }
-    return cpu_fallback::Kernel<"instance_norm_backward", sig::instance_norm_backward>::call(
+    return audited_host_fallback<"instance_norm_backward", sig::instance_norm_backward>(
         grad_out, input, weight, bias, running_mean, running_var, use_input_stats, eps);
 }
 
@@ -871,7 +871,7 @@ std::tuple<Tensor, Tensor, Tensor> native_batch_norm_kernel(
                                     momentum, eps)) {
         return *r;
     }
-    return cpu_fallback::Kernel<"native_batch_norm", sig::native_batch_norm>::call(
+    return audited_host_fallback<"native_batch_norm", sig::native_batch_norm>(
         input, weight, bias, running_mean, running_var, training, momentum, eps);
 }
 
@@ -884,7 +884,7 @@ Tensor batch_norm_kernel(const Tensor& input, const std::optional<Tensor>& weigh
                                     momentum, eps)) {
         return std::get<0>(*r);
     }
-    return cpu_fallback::Kernel<"batch_norm", sig::batch_norm>::call(
+    return audited_host_fallback<"batch_norm", sig::batch_norm>(
         input, weight, bias, running_mean, running_var, training, momentum, eps);
 }
 
@@ -897,8 +897,8 @@ std::tuple<Tensor, Tensor, Tensor> native_batch_norm_backward_kernel(
                                      save_mean, save_invstd, train, eps, &output_mask)) {
         return *r;
     }
-    return cpu_fallback::Kernel<"native_batch_norm_backward",
-                                sig::native_batch_norm_backward>::call(
+    return audited_host_fallback<"native_batch_norm_backward",
+                                sig::native_batch_norm_backward>(
         grad_out, input, weight, running_mean, running_var, save_mean, save_invstd, train, eps,
         output_mask);
 }
@@ -911,7 +911,7 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_kernel(
                                      std::nullopt, std::nullopt, training, eps, nullptr)) {
         return *r;
     }
-    return cpu_fallback::Kernel<"batch_norm_backward", sig::batch_norm_backward>::call(
+    return audited_host_fallback<"batch_norm_backward", sig::batch_norm_backward>(
         grad_out, input, weight, running_mean, running_var, training, eps);
 }
 

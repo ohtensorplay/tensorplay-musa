@@ -6,7 +6,6 @@
 #include <optional>
 #include <vector>
 
-#include "CpuFallback.h"
 #include "Dispatcher.h"
 #include "MusaBlas.h"
 #include "MusaKernels.h"
@@ -292,17 +291,17 @@ std::optional<Tensor> matmul_native(const Tensor& a, const Tensor& b, double alp
 
 Tensor mm_kernel(const Tensor& self, const Tensor& mat2) {
     if (auto r = matmul_native(self, mat2, 1.0)) return *r;
-    return cpu_fallback::Kernel<"mm", sig::mm>::call(self, mat2);
+    return audited_host_fallback<"mm", sig::mm>(self, mat2);
 }
 
 Tensor bmm_kernel(const Tensor& self, const Tensor& mat2) {
     if (auto r = matmul_native(self, mat2, 1.0)) return *r;
-    return cpu_fallback::Kernel<"bmm", sig::bmm>::call(self, mat2);
+    return audited_host_fallback<"bmm", sig::bmm>(self, mat2);
 }
 
 Tensor matmul_kernel(const Tensor& self, const Tensor& other) {
     if (auto r = matmul_native(self, other, 1.0)) return *r;
-    return cpu_fallback::Kernel<"matmul", sig::matmul>::call(self, other);
+    return audited_host_fallback<"matmul", sig::matmul>(self, other);
 }
 
 Tensor addmm_kernel(const Tensor& self, const Tensor& mat1, const Tensor& mat2,
@@ -319,7 +318,7 @@ Tensor addmm_kernel(const Tensor& self, const Tensor& mat1, const Tensor& mat2,
         if (bval != 0.0) out.add_(self, beta);
         return out;
     }
-    return cpu_fallback::Kernel<"addmm", sig::addmm>::call(self, mat1, mat2, beta, alpha);
+    return audited_host_fallback<"addmm", sig::addmm>(self, mat1, mat2, beta, alpha);
 }
 
 Tensor linear_kernel(const Tensor& input, const Tensor& weight,
@@ -327,7 +326,7 @@ Tensor linear_kernel(const Tensor& input, const Tensor& weight,
     const Tensor wt = weight.t();
     const Tensor* bptr = (bias.has_value() && bias->defined()) ? &(*bias) : nullptr;
     if (auto r = matmul_native(input, wt, 1.0, bptr)) return *r;
-    return cpu_fallback::Kernel<"linear", sig::linear>::call(input, weight, bias);
+    return audited_host_fallback<"linear", sig::linear>(input, weight, bias);
 }
 
 Tensor baddbmm_kernel(const Tensor& self, const Tensor& batch1, const Tensor& batch2,
@@ -337,7 +336,7 @@ Tensor baddbmm_kernel(const Tensor& self, const Tensor& batch1, const Tensor& ba
         if (beta.toDouble() != 0.0) out.add_(self, beta);
         return out;
     }
-    return cpu_fallback::Kernel<"baddbmm", sig::baddbmm>::call(self, batch1, batch2, beta, alpha);
+    return audited_host_fallback<"baddbmm", sig::baddbmm>(self, batch1, batch2, beta, alpha);
 }
 
 Tensor& baddbmm_inplace_kernel(Tensor& self, const Tensor& batch1, const Tensor& batch2,
@@ -350,21 +349,21 @@ Tensor& baddbmm_inplace_kernel(Tensor& self, const Tensor& batch1, const Tensor&
         }
         return self;
     }
-    return cpu_fallback::Kernel<"baddbmm_", sig::baddbmm_>::call(self, batch1, batch2, beta, alpha);
+    return audited_host_fallback<"baddbmm_", sig::baddbmm_>(self, batch1, batch2, beta, alpha);
 }
 
 Tensor mv_kernel(const Tensor& self, const Tensor& vec) {
     if (self.dim() == 2 && vec.dim() == 1) {
         if (auto r = matmul_native(self, vec, 1.0)) return *r;
     }
-    return cpu_fallback::Kernel<"mv", sig::mv>::call(self, vec);
+    return audited_host_fallback<"mv", sig::mv>(self, vec);
 }
 
 Tensor dot_kernel(const Tensor& self, const Tensor& tensor) {
     if (self.dim() == 1 && tensor.dim() == 1) {
         if (auto r = matmul_native(self, tensor, 1.0)) return *r;
     }
-    return cpu_fallback::Kernel<"dot", sig::dot>::call(self, tensor);
+    return audited_host_fallback<"dot", sig::dot>(self, tensor);
 }
 
 Tensor outer_kernel(const Tensor& self, const Tensor& vec2) {
@@ -374,7 +373,7 @@ Tensor outer_kernel(const Tensor& self, const Tensor& vec2) {
             return *r;
         }
     }
-    return cpu_fallback::Kernel<"outer", sig::outer>::call(self, vec2);
+    return audited_host_fallback<"outer", sig::outer>(self, vec2);
 }
 
 Tensor addmv_kernel(const Tensor& self, const Tensor& mat, const Tensor& vec,
@@ -386,7 +385,7 @@ Tensor addmv_kernel(const Tensor& self, const Tensor& mat, const Tensor& vec,
             return out;
         }
     }
-    return cpu_fallback::Kernel<"addmv", sig::addmv>::call(self, mat, vec, beta, alpha);
+    return audited_host_fallback<"addmv", sig::addmv>(self, mat, vec, beta, alpha);
 }
 
 Tensor& addmv_inplace_kernel(Tensor& self, const Tensor& mat, const Tensor& vec,
@@ -398,7 +397,7 @@ Tensor& addmv_inplace_kernel(Tensor& self, const Tensor& mat, const Tensor& vec,
             return self;
         }
     }
-    return cpu_fallback::Kernel<"addmv_", sig::addmv_>::call(self, mat, vec, beta, alpha);
+    return audited_host_fallback<"addmv_", sig::addmv_>(self, mat, vec, beta, alpha);
 }
 
 Tensor addr_kernel(const Tensor& self, const Tensor& vec1, const Tensor& vec2,
@@ -411,7 +410,7 @@ Tensor addr_kernel(const Tensor& self, const Tensor& vec1, const Tensor& vec2,
             return out;
         }
     }
-    return cpu_fallback::Kernel<"addr", sig::addr>::call(self, vec1, vec2, beta, alpha);
+    return audited_host_fallback<"addr", sig::addr>(self, vec1, vec2, beta, alpha);
 }
 
 Tensor& addr_inplace_kernel(Tensor& self, const Tensor& vec1, const Tensor& vec2,
@@ -424,7 +423,7 @@ Tensor& addr_inplace_kernel(Tensor& self, const Tensor& vec1, const Tensor& vec2
             return self;
         }
     }
-    return cpu_fallback::Kernel<"addr_", sig::addr_>::call(self, vec1, vec2, beta, alpha);
+    return audited_host_fallback<"addr_", sig::addr_>(self, vec1, vec2, beta, alpha);
 }
 
 // ---------------------------------------------------------------------------
@@ -583,7 +582,7 @@ Tensor addbmm_kernel(const Tensor& self, const Tensor& batch1, const Tensor& bat
         Tensor base = (b == 1.0) ? self : self.mul(Scalar(b));
         return base.add(prod);
     }
-    return cpu_fallback::Kernel<"addbmm", sig::addbmm>::call(self, batch1, batch2, beta, alpha);
+    return audited_host_fallback<"addbmm", sig::addbmm>(self, batch1, batch2, beta, alpha);
 }
 
 Tensor& addbmm_inplace_kernel(Tensor& self, const Tensor& batch1, const Tensor& batch2,
@@ -594,7 +593,7 @@ Tensor& addbmm_inplace_kernel(Tensor& self, const Tensor& batch1, const Tensor& 
         strided_copy(self, r);
         return self;
     }
-    return cpu_fallback::Kernel<"addbmm_", sig::addbmm_>::call(self, batch1, batch2, beta, alpha);
+    return audited_host_fallback<"addbmm_", sig::addbmm_>(self, batch1, batch2, beta, alpha);
 }
 
 Tensor vdot_kernel(const Tensor& self, const Tensor& other) {
@@ -602,7 +601,7 @@ Tensor vdot_kernel(const Tensor& self, const Tensor& other) {
         other.dim() == 1 && isFloatingType(self.dtype()) && self.dtype() == other.dtype()) {
         return dot_kernel(self, other);
     }
-    return cpu_fallback::Kernel<"vdot", sig::vdot>::call(self, other);
+    return audited_host_fallback<"vdot", sig::vdot>(self, other);
 }
 
 } // namespace

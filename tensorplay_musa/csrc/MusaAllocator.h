@@ -9,6 +9,7 @@
 
 #include "Allocator.h"
 #include "Tensor.h"
+#include "tensorplay/stable/c_api.h"
 
 namespace tensorplay {
 namespace musa {
@@ -26,8 +27,16 @@ struct MemoryStats {
     int64_t block_count = 0;
 };
 
-// The backend's device allocator (also registered for DeviceType::PrivateUse1).
+// The backend's device allocator (also registered for DeviceType::PrivateUse1
+// via StableABI v1.0).
 Allocator* allocator();
+const TP_AllocatorVTable* stable_device_allocator_vtable();
+const TP_AllocatorVTable* stable_pinned_allocator_vtable();
+
+// Raw RTLD_GLOBAL allocator helpers (allocate/free from the caching allocator
+// & active graph MemPool so Triton / custom kernels share memory cleanly).
+void* raw_alloc(size_t nbytes, int device);
+void raw_delete(void* ptr);
 
 // Pinned host memory allocator (musaHostAlloc-backed caching pool).
 Allocator* pinned_host_allocator();
@@ -63,6 +72,7 @@ uint64_t next_graph_pool_id();
 void begin_allocate_to_pool(int index, musaStream_t s, uint64_t pool_id);
 void end_allocate_to_pool(int index, musaStream_t s, uint64_t pool_id);
 void release_pool(int index, uint64_t pool_id);
+int64_t pool_use_count(int index, uint64_t pool_id);
 std::pair<int64_t, int64_t> pool_capture_stats(int index, uint64_t pool_id);
 
 } // namespace musa

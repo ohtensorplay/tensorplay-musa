@@ -82,9 +82,7 @@ bool mccl_data_type(int code, mcclDataType_t* out) {
         case 3: *out = mcclFloat16; return true;
         case 4: *out = mcclFloat32; return true;
         case 5: *out = mcclFloat64; return true;
-#if defined(MARCH_TYPE) && (MARCH_TYPE >= 220)
         case 6: *out = mcclBfloat16; return true;
-#endif
         case 7: *out = mcclInt8; return true;
         case 8: *out = mcclUint32; return true;
         case 9: *out = mcclUint64; return true;

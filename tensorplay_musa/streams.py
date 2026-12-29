@@ -1,8 +1,7 @@
-"""Streams, events and stream contexts for MUSA devices."""
+"""Streams, events, and stream contexts for MUSA devices."""
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
 import sys
 
@@ -11,8 +10,8 @@ import tensorplay as tp
 from . import _library
 
 __all__ = [
-    "Stream",
     "Event",
+    "Stream",
     "StreamContext",
     "current_stream",
     "default_stream",
@@ -27,7 +26,11 @@ def _resolve_device(device=None) -> int:
     if isinstance(device, int):
         return device
     idx = tp.device(device).index
-    return int(tp._C._privateuse1_current_device()) if idx is None or idx < 0 else int(idx)
+    return (
+        int(tp._C._privateuse1_current_device())
+        if idx is None or idx < 0
+        else int(idx)
+    )
 
 
 def _check_rc(rc: int, context: str) -> None:
@@ -40,6 +43,8 @@ def _check_rc(rc: int, context: str) -> None:
 
 class Event:
     """Synchronization and timing marker recorded on a MUSA stream."""
+
+    __slots__ = ("_device", "_handle")
 
     def __init__(
         self,
@@ -59,6 +64,10 @@ class Event:
     @property
     def musa_event(self) -> int:
         return self._handle
+
+    @property
+    def device(self) -> tp.device:
+        return tp.device(f"musa:{self._device}")
 
     def record(self, stream: "Stream | None" = None) -> None:
         if stream is None:
@@ -98,19 +107,22 @@ class Event:
         return ms
 
     def __del__(self) -> None:
+        handle = getattr(self, "_handle", 0)
+        if not handle:
+            return
+        self._handle = 0
         if sys is None or sys.is_finalizing():
             return
-        handle = getattr(self, "_handle", 0)
-        if handle:
-            try:
-                _library().tp_musa_event_destroy(ctypes.c_void_p(handle))
-            except Exception:
-                pass
-            self._handle = 0
+        try:
+            _library().tp_musa_event_destroy(ctypes.c_void_p(handle))
+        except Exception:
+            pass
 
 
 class Stream:
     """Asynchronous command queue on a MUSA device."""
+
+    __slots__ = ("_device", "_handle", "_owns")
 
     def __init__(
         self,
@@ -131,6 +143,21 @@ class Stream:
 
     @property
     def musa_stream(self) -> int:
+        """Raw ``musaStream_t`` handle."""
+        return self._handle
+
+    @property
+    def raw_stream(self) -> int:
+        """Device-agnostic raw stream handle (used by Stax GenericAcceleratorInterface)."""
+        return self._handle
+
+    @property
+    def cuda_stream(self) -> int:
+        """Accelerator-interop raw stream alias."""
+        return self._handle
+
+    @property
+    def stream_id(self) -> int:
         return self._handle
 
     @property
@@ -177,6 +204,12 @@ class Stream:
         event.record(self)
         return event
 
+    def __int__(self) -> int:
+        return self._handle
+
+    def __index__(self) -> int:
+        return self._handle
+
     def __eq__(self, other: object) -> bool:
         return (
             isinstance(other, Stream)
@@ -188,35 +221,42 @@ class Stream:
         return hash((self._handle, self._device))
 
     def __repr__(self) -> str:
-        return f"<tensorplay_musa.Stream device=musa:{self._device} musa_stream={self._handle:#x}>"
+        return (
+            f"<tensorplay.musa.Stream device=musa:{self._device} "
+            f"musa_stream={self._handle:#x}>"
+        )
 
     def __del__(self) -> None:
+        owns = getattr(self, "_owns", False)
+        handle = getattr(self, "_handle", 0)
+        if not owns or not handle:
+            return
+        self._owns = False
+        self._handle = 0
         if sys is None or sys.is_finalizing():
             return
-        if getattr(self, "_owns", False) and getattr(self, "_handle", 0):
-            try:
-                _library().tp_musa_stream_destroy(
-                    ctypes.c_void_p(self._handle), self._device
-                )
-            except Exception:
-                pass
-            self._handle = 0
+        try:
+            _library().tp_musa_stream_destroy(ctypes.c_void_p(handle), self._device)
+        except Exception:
+            pass
 
 
 def default_stream(device=None) -> Stream:
     idx = _resolve_device(device)
     handle = _library().tp_musa_default_stream(idx)
-    return Stream(device=idx, _handle=int(handle), _owns=False)
+    return Stream(device=idx, _handle=int(handle or 0), _owns=False)
 
 
 def current_stream(device=None) -> Stream:
     idx = _resolve_device(device)
     handle = _library().tp_musa_current_stream(idx)
-    return Stream(device=idx, _handle=int(handle), _owns=False)
+    return Stream(device=idx, _handle=int(handle or 0), _owns=False)
 
 
 def set_stream(s: Stream) -> None:
-    _library().tp_musa_set_current_stream(s.device_index, ctypes.c_void_p(s.musa_stream))
+    _library().tp_musa_set_current_stream(
+        s.device_index, ctypes.c_void_p(s.musa_stream)
+    )
 
 
 class StreamContext:
@@ -247,7 +287,10 @@ class StreamContext:
             _library().tp_musa_set_current_stream(
                 self._stream.device_index, ctypes.c_void_p(self._prev_stream_handle)
             )
-        if self._prev_device is not None and self._prev_device != self._stream.device_index:
+        if (
+            self._prev_device is not None
+            and self._prev_device != self._stream.device_index
+        ):
             tp._C._privateuse1_set_device(self._prev_device)
 
 

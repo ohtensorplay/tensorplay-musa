@@ -13,30 +13,10 @@
 #include "Dispatcher.h"
 #include "Generator.h"
 #include "MusaKernels.h"
-#include "CpuFallback.h"
 #include "tensorplay/ops/KernelSignatures.h"
 
 namespace tensorplay {
 namespace musa {
-
-extern "C" {
-int tp_musa_uniform(void* dst, int dtype, double from, double to, int64_t n, uint64_t seed,
-                    uint64_t offset, musaStream_t s);
-int tp_musa_normal(void* dst, int dtype, double mean, double std, int64_t n, uint64_t seed,
-                   uint64_t offset, musaStream_t s);
-int tp_musa_randint(void* dst, int dtype, int64_t low, int64_t high, int64_t n, uint64_t seed,
-                    uint64_t offset, musaStream_t s);
-int tp_musa_bernoulli_p(void* dst, int dtype, double p, int64_t n, uint64_t seed,
-                        uint64_t offset, musaStream_t s);
-int tp_musa_bernoulli_tensor(void* dst, const void* probs, int dtype, int probs_dtype,
-                             int64_t n, uint64_t seed, uint64_t offset, musaStream_t s);
-int tp_musa_dropout_fwd(const void* src, void* dst, void* mask, int dtype, double p, int64_t n,
-                        uint64_t seed, uint64_t offset, musaStream_t s);
-int tp_musa_dropout_bwd(const void* grad, const void* mask, void* out, int dtype, double scale,
-                        int64_t n, musaStream_t s);
-int tp_musa_randperm(void* dst, int dtype, int64_t n, uint64_t seed, uint64_t offset,
-                     void* scratch, size_t* scratch_bytes, musaStream_t s);
-}
 
 namespace {
 

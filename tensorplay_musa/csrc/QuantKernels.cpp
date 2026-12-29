@@ -5,7 +5,6 @@
 #include <optional>
 #include <vector>
 
-#include "CpuFallback.h"
 #include "Dispatcher.h"
 #include "MusaBlas.h"
 #include "MusaKernels.h"
@@ -13,23 +12,6 @@
 
 namespace tensorplay {
 namespace musa {
-
-extern "C" {
-int tp_musa_quant_fp8(const void* src, void* dst, const float* scale, int src_dtype, int is_e5m2,
-                      int64_t n, musaStream_t s);
-int tp_musa_dequant_fp8(const void* src, void* dst, const float* scale, int dst_dtype, int is_e5m2,
-                        int64_t n, musaStream_t s);
-int tp_musa_quant_per_tensor(const void* src, void* dst, int src_dtype, int dst_dtype,
-                             float inv_scale, int64_t zp, int64_t qmin, int64_t qmax, int64_t n,
-                             musaStream_t s);
-int tp_musa_quant_per_channel(const void* src, void* dst, const float* scales, const int64_t* zps,
-                              int src_dtype, int dst_dtype, int64_t outer, int64_t ch,
-                              int64_t inner, int64_t qmin, int64_t qmax, musaStream_t s);
-int tp_musa_int_mm(const int8_t* A, const int8_t* B, int32_t* C, int64_t M, int64_t N, int64_t K,
-                   musaStream_t s);
-int tp_musa_weight_int8pack_mm(const void* A, const int8_t* B, const void* scales, void* C,
-                               int dtype, int64_t M, int64_t N, int64_t K, musaStream_t s);
-}
 
 namespace {
 
@@ -41,14 +23,14 @@ bool is_fp8_supported(DType dt) {
 
 Tensor quantize_affine_float8_kernel(const Tensor& self, const Tensor& scale, DType dtype) {
     if (!self.device().is_privateuse1() || !is_fp8_supported(dtype) || scale.numel() != 1) {
-        return cpu_fallback::Kernel<"quantize_affine_float8", sig::quantize_affine_float8>::call(
+        return audited_host_fallback<"quantize_affine_float8", sig::quantize_affine_float8>(
             self, scale, dtype);
     }
     const int index = index_of(self.device());
     Tensor x = contiguous_on_device(self);
     const auto scode = dtype_code(x.dtype());
     if (!scode) {
-        return cpu_fallback::Kernel<"quantize_affine_float8", sig::quantize_affine_float8>::call(
+        return audited_host_fallback<"quantize_affine_float8", sig::quantize_affine_float8>(
             self, scale, dtype);
     }
     Tensor sc = contiguous_on_device(
@@ -69,15 +51,15 @@ Tensor quantize_affine_float8_kernel(const Tensor& self, const Tensor& scale, DT
 Tensor dequantize_affine_float8_kernel(const Tensor& self, const Tensor& scale,
                                        DType output_dtype) {
     if (!self.device().is_privateuse1() || !is_fp8_supported(self.dtype()) || scale.numel() != 1) {
-        return cpu_fallback::Kernel<"dequantize_affine_float8",
-                                    sig::dequantize_affine_float8>::call(self, scale, output_dtype);
+        return audited_host_fallback<"dequantize_affine_float8",
+                                    sig::dequantize_affine_float8>(self, scale, output_dtype);
     }
     const int index = index_of(self.device());
     Tensor x = contiguous_on_device(self);
     const auto dcode = dtype_code(output_dtype);
     if (!dcode) {
-        return cpu_fallback::Kernel<"dequantize_affine_float8",
-                                    sig::dequantize_affine_float8>::call(self, scale, output_dtype);
+        return audited_host_fallback<"dequantize_affine_float8",
+                                    sig::dequantize_affine_float8>(self, scale, output_dtype);
     }
     Tensor sc = contiguous_on_device(
         scale.device().is_privateuse1()
@@ -97,7 +79,7 @@ Tensor dequantize_affine_float8_kernel(const Tensor& self, const Tensor& scale,
 Tensor quantize_per_tensor_kernel(const Tensor& self, double scale, int64_t zero_point,
                                   DType dtype) {
     if (!self.device().is_privateuse1()) {
-        return cpu_fallback::Kernel<"quantize_per_tensor", sig::quantize_per_tensor>::call(
+        return audited_host_fallback<"quantize_per_tensor", sig::quantize_per_tensor>(
             self, scale, zero_point, dtype);
     }
     const int index = index_of(self.device());
@@ -106,7 +88,7 @@ Tensor quantize_per_tensor_kernel(const Tensor& self, double scale, int64_t zero
     const auto dcode = dtype_code(dtype);
     if (!scode || !dcode ||
         (dtype != DType::Int8 && dtype != DType::UInt8 && dtype != DType::Int32)) {
-        return cpu_fallback::Kernel<"quantize_per_tensor", sig::quantize_per_tensor>::call(
+        return audited_host_fallback<"quantize_per_tensor", sig::quantize_per_tensor>(
             self, scale, zero_point, dtype);
     }
     int64_t qmin = -128, qmax = 127;
@@ -131,21 +113,21 @@ Tensor quantize_per_tensor_kernel(const Tensor& self, double scale, int64_t zero
 Tensor quantize_per_channel_kernel(const Tensor& self, const Tensor& scales,
                                    const Tensor& zero_points, int64_t axis, DType dtype) {
     if (!self.device().is_privateuse1() || (dtype != DType::Int8 && dtype != DType::UInt8)) {
-        return cpu_fallback::Kernel<"quantize_per_channel", sig::quantize_per_channel>::call(
+        return audited_host_fallback<"quantize_per_channel", sig::quantize_per_channel>(
             self, scales, zero_points, axis, dtype);
     }
     const int index = index_of(self.device());
     const int64_t nd = self.dim();
     int64_t ax = axis < 0 ? axis + nd : axis;
     if (ax < 0 || ax >= nd) {
-        return cpu_fallback::Kernel<"quantize_per_channel", sig::quantize_per_channel>::call(
+        return audited_host_fallback<"quantize_per_channel", sig::quantize_per_channel>(
             self, scales, zero_points, axis, dtype);
     }
     Tensor x = contiguous_on_device(self);
     const auto scode = dtype_code(x.dtype());
     const auto dcode = dtype_code(dtype);
     if (!scode || !dcode) {
-        return cpu_fallback::Kernel<"quantize_per_channel", sig::quantize_per_channel>::call(
+        return audited_host_fallback<"quantize_per_channel", sig::quantize_per_channel>(
             self, scales, zero_points, axis, dtype);
     }
     Tensor sc = contiguous_on_device(
@@ -183,7 +165,7 @@ Tensor scaled_mm_kernel(const Tensor& self, const Tensor& mat2, const Tensor& sc
                         std::optional<DType> out_dtype, bool use_fast_accum) {
     if (!self.device().is_privateuse1() || !mat2.device().is_privateuse1() || self.dim() != 2 ||
         mat2.dim() != 2) {
-        return cpu_fallback::Kernel<"_scaled_mm", sig::_scaled_mm>::call(
+        return audited_host_fallback<"_scaled_mm", sig::_scaled_mm>(
             self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum);
     }
     const int index = index_of(self.device());

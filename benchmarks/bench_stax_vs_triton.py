@@ -77,14 +77,14 @@ def run_tensorplay() -> dict[str, dict[str, float]]:
     def pw_fn(a, b):
         return (a * b + 1.0).sigmoid() * F.silu(a) - b.abs()
     c_pw = tp.compile(pw_fn, backend="stax")
-    cg_pw = tp.compile(pw_fn, backend="musa_stax_graphs")
+    cg_pw = tp.compile(pw_fn, backend="musa", mode="reduce-overhead")
     record("pointwise_fp32_4M", lambda: pw_fn(x, y), lambda: c_pw(x, y), lambda: cg_pw(x, y))
 
     # 2. Pointwise FP16 (4096x1024)
     xh = x.half()
     yh = y.half()
     c_pwh = tp.compile(pw_fn, backend="stax")
-    cg_pwh = tp.compile(pw_fn, backend="musa_stax_graphs")
+    cg_pwh = tp.compile(pw_fn, backend="musa", mode="reduce-overhead")
     record("pointwise_fp16_4M", lambda: pw_fn(xh, yh), lambda: c_pwh(xh, yh), lambda: cg_pwh(xh, yh))
 
     # 3. Strided + Broadcast Pointwise (2048x2048 transposed)

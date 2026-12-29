@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Content-addressed fallback object cache for `mcc` when a specific MUSA SDK's
+# compiler driver defeats `ccache` direct mode (e.g., non-deterministic temp
+# paths or split device flags).
+#
+# Preserves `-MMD -MF <depfile>` alongside the cached `.o` so Ninja NEVER gets
+# frozen 0-dep objects!
+#
+# Cache key covers:
+#   - `mcc` binary identity (size + mtime)
+#   - normalized compile flags (excluding `-o <out>`, `-MF <dep>`, `-MT <mt>`)
+#   - SHA-256 of the source file AND every header listed in the stored depfile
+#
+# Environment:
+#   TP_MUSA_OBJ_CACHE_DIR  override cache root (default configured by CMake)
+
+set -u
+
+real="@TP_MUSA_MCC@"
+cache="${TP_MUSA_OBJ_CACHE_DIR:-@TP_MUSA_OBJ_CACHE_DIR@}"
+mkdir -p "$cache" 2>/dev/null || true
+
+out=""
+depfile=""
+src=""
+filtered=()
+
+i=1
+argc=$#
+argv=("$@")
+while [ $i -le $argc ]; do
+  arg="${argv[$((i-1))]}"
+  case "$arg" in
+    -o)
+      out="${argv[$i]:-}"
+      i=$((i+2))
+      continue
+      ;;
+    -MF)
+      depfile="${argv[$i]:-}"
+      i=$((i+2))
+      continue
+      ;;
+    -MT|-MQ)
+      i=$((i+2))
+      continue
+      ;;
+    -c)
+      filtered+=("$arg")
+      i=$((i+1))
+      continue
+      ;;
+    -*)
+      filtered+=("$arg")
+      i=$((i+1))
+      continue
+      ;;
+    *)
+      if [ -f "$arg" ]; then
+        src="$arg"
+      else
+        filtered+=("$arg")
+      fi
+      i=$((i+1))
+      continue
+      ;;
+  esac
+done
+
+if [ -z "$out" ] || [ -z "$src" ] || [ ! -r "$src" ]; then
+  exec "$real" "$@"
+fi
+
+identity=$(stat -c '%s:%Y' "$real" 2>/dev/null || echo unknown)
+# Primary lookup key: compiler identity + flags + source bytes.
+base_key=$({ printf '%s\n' "$identity" "${filtered[@]}"; sha256sum < "$src"; } \
+           | sha256sum | cut -d' ' -f1)
+manifest="$cache/${base_key}.deps"
+entry_obj="$cache/${base_key}.o"
+entry_dep="$cache/${base_key}.d"
+
+# Verify every header recorded in the previous depfile still matches its SHA-256.
+if [ -f "$entry_obj" ] && [ -f "$manifest" ]; then
+  if sha256sum -c --status "$manifest" 2>/dev/null; then
+    cp "$entry_obj" "$out" || exec "$real" "$@"
+    if [ -n "$depfile" ] && [ -f "$entry_dep" ]; then
+      cp "$entry_dep" "$depfile" 2>/dev/null || true
+    fi
+    exit 0
+  fi
+fi
+
+# Cache miss: invoke real mcc and atomically populate cache + header manifest.
+"$real" "$@" || exit $?
+
+if [ -f "$out" ]; then
+  staging_o="$cache/.${base_key}.o.$$"
+  cp "$out" "$staging_o" && mv -f "$staging_o" "$entry_obj" || rm -f "$staging_o"
+  if [ -n "$depfile" ] && [ -f "$depfile" ]; then
+    staging_d="$cache/.${base_key}.d.$$"
+    cp "$depfile" "$staging_d" && mv -f "$staging_d" "$entry_dep" || rm -f "$staging_d"
+    # Parse make-style depfile into sha256sum manifest for direct verification.
+    python3 - "$depfile" "$cache/.${base_key}.deps.$$" "$manifest" <<'PY' 2>/dev/null || true
+import hashlib, os, sys
+dep_path, tmp_path, out_path = sys.argv[1:4]
+text = open(dep_path, encoding="utf-8", errors="replace").read()
+text = text.replace("\\\r\n", " ").replace("\\\n", " ")
+_, _, rhs = text.partition(":")
+deps = []
+for tok in rhs.split():
+    tok = tok.replace("\\ ", " ")
+    if os.path.isfile(tok) and tok not in deps:
+        deps.append(tok)
+lines = []
+for p in sorted(deps):
+    h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+    lines.append(f"{h}  {p}\n")
+with open(tmp_path, "w", encoding="utf-8") as f:
+    f.writelines(lines)
+os.replace(tmp_path, out_path)
+PY
+  fi
+fi
+exit 0

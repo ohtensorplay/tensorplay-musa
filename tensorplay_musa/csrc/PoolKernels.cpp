@@ -16,7 +16,6 @@
 #include <tuple>
 #include <vector>
 
-#include "CpuFallback.h"
 #include "Dispatcher.h"
 #include "MusaKernels.h"
 #include "tensorplay/ops/KernelSignatures.h"
@@ -412,7 +411,7 @@ Tensor max_pool2d_kernel(const Tensor& input, const std::vector<int64_t>& kernel
             return unbatched ? y.squeeze(0) : y;
         }
     }
-    return cpu_fallback::Kernel<"max_pool2d", sig::max_pool2d>::call(
+    return audited_host_fallback<"max_pool2d", sig::max_pool2d>(
         input, kernel_size, stride, padding, dilation, ceil_mode);
 }
 
@@ -429,7 +428,7 @@ std::tuple<Tensor, Tensor> max_pool2d_with_indices_kernel(
                              : std::make_tuple(y, idx);
         }
     }
-    return cpu_fallback::Kernel<"max_pool2d_with_indices", sig::max_pool2d_with_indices>::call(
+    return audited_host_fallback<"max_pool2d_with_indices", sig::max_pool2d_with_indices>(
         input, kernel_size, stride, padding, dilation, ceil_mode);
 }
 
@@ -446,7 +445,7 @@ std::tuple<Tensor, Tensor> max_pool3d_with_indices_kernel(
                              : std::make_tuple(y, idx);
         }
     }
-    return cpu_fallback::Kernel<"max_pool3d_with_indices", sig::max_pool3d_with_indices>::call(
+    return audited_host_fallback<"max_pool3d_with_indices", sig::max_pool3d_with_indices>(
         input, kernel_size, stride, padding, dilation, ceil_mode);
 }
 
@@ -461,7 +460,7 @@ Tensor avg_pool2d_kernel(const Tensor& input, const std::vector<int64_t>& kernel
             return unbatched ? r->squeeze(0) : *r;
         }
     }
-    return cpu_fallback::Kernel<"avg_pool2d", sig::avg_pool2d>::call(
+    return audited_host_fallback<"avg_pool2d", sig::avg_pool2d>(
         input, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override);
 }
 
@@ -476,7 +475,7 @@ Tensor avg_pool3d_kernel(const Tensor& input, const std::vector<int64_t>& kernel
             return unbatched ? r->squeeze(0) : *r;
         }
     }
-    return cpu_fallback::Kernel<"avg_pool3d", sig::avg_pool3d>::call(
+    return audited_host_fallback<"avg_pool3d", sig::avg_pool3d>(
         input, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override);
 }
 
@@ -493,7 +492,7 @@ Tensor max_pool2d_backward_kernel(const Tensor& grad_output, const Tensor& input
             return unbatched ? r->squeeze(0) : *r;
         }
     }
-    return cpu_fallback::Kernel<"max_pool2d_backward", sig::max_pool2d_backward>::call(
+    return audited_host_fallback<"max_pool2d_backward", sig::max_pool2d_backward>(
         grad_output, input, kernel_size, stride, padding, dilation, ceil_mode);
 }
 
@@ -510,7 +509,7 @@ Tensor max_pool3d_backward_kernel(const Tensor& grad_output, const Tensor& input
             return unbatched ? r->squeeze(0) : *r;
         }
     }
-    return cpu_fallback::Kernel<"max_pool3d_backward", sig::max_pool3d_backward>::call(
+    return audited_host_fallback<"max_pool3d_backward", sig::max_pool3d_backward>(
         grad_output, input, kernel_size, stride, padding, dilation, ceil_mode);
 }
 
@@ -530,8 +529,8 @@ Tensor max_pool2d_with_indices_backward_kernel(
             }
         }
     }
-    return cpu_fallback::Kernel<"max_pool2d_with_indices_backward",
-                                sig::max_pool2d_with_indices_backward>::call(
+    return audited_host_fallback<"max_pool2d_with_indices_backward",
+                                sig::max_pool2d_with_indices_backward>(
         grad_output, input, kernel_size, stride, padding, dilation, ceil_mode, indices);
 }
 
@@ -551,8 +550,8 @@ Tensor max_pool3d_with_indices_backward_kernel(
             }
         }
     }
-    return cpu_fallback::Kernel<"max_pool3d_with_indices_backward",
-                                sig::max_pool3d_with_indices_backward>::call(
+    return audited_host_fallback<"max_pool3d_with_indices_backward",
+                                sig::max_pool3d_with_indices_backward>(
         grad_output, input, kernel_size, stride, padding, dilation, ceil_mode, indices);
 }
 
@@ -570,7 +569,7 @@ Tensor avg_pool2d_backward_kernel(const Tensor& grad_output, const Tensor& input
             return unbatched ? r->squeeze(0) : *r;
         }
     }
-    return cpu_fallback::Kernel<"avg_pool2d_backward", sig::avg_pool2d_backward>::call(
+    return audited_host_fallback<"avg_pool2d_backward", sig::avg_pool2d_backward>(
         grad_output, input, kernel_size, stride, padding, ceil_mode, count_include_pad,
         divisor_override);
 }
@@ -589,7 +588,7 @@ Tensor avg_pool3d_backward_kernel(const Tensor& grad_output, const Tensor& input
             return unbatched ? r->squeeze(0) : *r;
         }
     }
-    return cpu_fallback::Kernel<"avg_pool3d_backward", sig::avg_pool3d_backward>::call(
+    return audited_host_fallback<"avg_pool3d_backward", sig::avg_pool3d_backward>(
         grad_output, input, kernel_size, stride, padding, ceil_mode, count_include_pad,
         divisor_override);
 }
@@ -602,7 +601,7 @@ Tensor adaptive_avg_pool2d_kernel(const Tensor& input,
         const Tensor& y = std::get<0>(*r);
         return unbatched ? y.squeeze(0) : y;
     }
-    return cpu_fallback::Kernel<"adaptive_avg_pool2d", sig::adaptive_avg_pool2d>::call(
+    return audited_host_fallback<"adaptive_avg_pool2d", sig::adaptive_avg_pool2d>(
         input, output_size);
 }
 
@@ -614,7 +613,7 @@ Tensor adaptive_avg_pool3d_kernel(const Tensor& input,
         const Tensor& y = std::get<0>(*r);
         return unbatched ? y.squeeze(0) : y;
     }
-    return cpu_fallback::Kernel<"adaptive_avg_pool3d", sig::adaptive_avg_pool3d>::call(
+    return audited_host_fallback<"adaptive_avg_pool3d", sig::adaptive_avg_pool3d>(
         input, output_size);
 }
 
@@ -627,8 +626,8 @@ std::tuple<Tensor, Tensor> adaptive_max_pool2d_with_indices_kernel(
         return unbatched ? std::make_tuple(y.squeeze(0), idx.squeeze(0))
                          : std::make_tuple(y, idx);
     }
-    return cpu_fallback::Kernel<"adaptive_max_pool2d_with_indices",
-                                sig::adaptive_max_pool2d_with_indices>::call(input, output_size);
+    return audited_host_fallback<"adaptive_max_pool2d_with_indices",
+                                sig::adaptive_max_pool2d_with_indices>(input, output_size);
 }
 
 std::tuple<Tensor, Tensor> adaptive_max_pool3d_kernel(const Tensor& input,
@@ -640,7 +639,7 @@ std::tuple<Tensor, Tensor> adaptive_max_pool3d_kernel(const Tensor& input,
         return unbatched ? std::make_tuple(y.squeeze(0), idx.squeeze(0))
                          : std::make_tuple(y, idx);
     }
-    return cpu_fallback::Kernel<"adaptive_max_pool3d", sig::adaptive_max_pool3d>::call(
+    return audited_host_fallback<"adaptive_max_pool3d", sig::adaptive_max_pool3d>(
         input, output_size);
 }
 
@@ -651,8 +650,8 @@ Tensor adaptive_avg_pool2d_backward_kernel(const Tensor& grad_output, const Tens
     if (auto r = adaptive_backward_core(go, x, 2, 1, nullptr)) {
         return unbatched ? r->squeeze(0) : *r;
     }
-    return cpu_fallback::Kernel<"adaptive_avg_pool2d_backward",
-                                sig::adaptive_avg_pool2d_backward>::call(grad_output, input);
+    return audited_host_fallback<"adaptive_avg_pool2d_backward",
+                                sig::adaptive_avg_pool2d_backward>(grad_output, input);
 }
 
 Tensor adaptive_avg_pool3d_backward_kernel(const Tensor& grad_output, const Tensor& input) {
@@ -662,8 +661,8 @@ Tensor adaptive_avg_pool3d_backward_kernel(const Tensor& grad_output, const Tens
     if (auto r = adaptive_backward_core(go, x, 3, 1, nullptr)) {
         return unbatched ? r->squeeze(0) : *r;
     }
-    return cpu_fallback::Kernel<"adaptive_avg_pool3d_backward",
-                                sig::adaptive_avg_pool3d_backward>::call(grad_output, input);
+    return audited_host_fallback<"adaptive_avg_pool3d_backward",
+                                sig::adaptive_avg_pool3d_backward>(grad_output, input);
 }
 
 Tensor adaptive_max_pool2d_backward_kernel(const Tensor& grad_output, const Tensor& input) {
@@ -673,8 +672,8 @@ Tensor adaptive_max_pool2d_backward_kernel(const Tensor& grad_output, const Tens
     if (auto r = adaptive_backward_core(go, x, 2, 0, nullptr)) {
         return unbatched ? r->squeeze(0) : *r;
     }
-    return cpu_fallback::Kernel<"adaptive_max_pool2d_backward",
-                                sig::adaptive_max_pool2d_backward>::call(grad_output, input);
+    return audited_host_fallback<"adaptive_max_pool2d_backward",
+                                sig::adaptive_max_pool2d_backward>(grad_output, input);
 }
 
 Tensor adaptive_max_pool2d_with_indices_backward_kernel(
@@ -687,8 +686,8 @@ Tensor adaptive_max_pool2d_with_indices_backward_kernel(
     if (auto r = adaptive_backward_core(go, x, 2, 0, &idx)) {
         return unbatched ? r->squeeze(0) : *r;
     }
-    return cpu_fallback::Kernel<"adaptive_max_pool2d_with_indices_backward",
-                                sig::adaptive_max_pool2d_with_indices_backward>::call(
+    return audited_host_fallback<"adaptive_max_pool2d_with_indices_backward",
+                                sig::adaptive_max_pool2d_with_indices_backward>(
         grad_output, input, output_size, indices);
 }
 
@@ -701,8 +700,8 @@ Tensor adaptive_max_pool3d_backward_kernel(const Tensor& grad_output, const Tens
     if (auto r = adaptive_backward_core(go, x, 3, 0, &idx)) {
         return unbatched ? r->squeeze(0) : *r;
     }
-    return cpu_fallback::Kernel<"adaptive_max_pool3d_backward",
-                                sig::adaptive_max_pool3d_backward>::call(grad_output, input,
+    return audited_host_fallback<"adaptive_max_pool3d_backward",
+                                sig::adaptive_max_pool3d_backward>(grad_output, input,
                                                                         indices);
 }
 

@@ -91,11 +91,11 @@ __global__ void amp_unscale_check_kernel(Foreach1Batch batch, float* __restrict_
     bool bad = false;
     for (int64_t i = threadIdx.x; i < len; i += blockDim.x) {
         float v = Scalar<T>::to_float(Scalar<T>::load(g + i));
-        if (isnan(v) || isinf(v)) {
+        if (std::isnan(v) || std::isinf(v)) {
             bad = true;
         } else {
             float scaled = v * inv;
-            if (isnan(scaled) || isinf(scaled)) bad = true;
+            if (std::isnan(scaled) || std::isinf(scaled)) bad = true;
             Scalar<T>::store(g + i, Scalar<T>::from(scaled));
         }
     }

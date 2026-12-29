@@ -1,60 +1,47 @@
 # tensorplay-musa
 
-TensorPlay's Moore Threads MUSA backend: a native, out-of-tree device backend
-that fills TensorPlay's `PrivateUse1` slot for MTT GPUs through the MUSA SDK.
+Next-generation Moore Threads **MUSA** backend for TensorPlay — a pure
+`PrivateUse1` / **StableABI v1.0** out-of-tree accelerator plugin engineered
+for **MTT S4000 (`mp_22`)** and **MTT S5000 / PH1 (`mp_31`+)** with zero
+legacy baggage.
 
-This manual is also published at <https://www.tensorplay.cn/docs/backends/musa/>,
-beside the core reference.
-
-```python
-import tensorplay as tp
-import tensorplay_musa            # compiles the native part on first load
-
-x = tp.randn(64, 64, device="musa", dtype=tp.bfloat16)
-y = (x @ x).relu().sum()
-print(y.item())
-```
-
-## What it provides
-
-- memory from a split/coalesce **caching allocator**, with MUSA VMM
-  `expandable_segments` and page-locked host memory for asynchronous copies;
-- kernels on muBLASLt, muDNN, muFFT, muSOLVER and muSPARSE, written as native
-  `.mu` device code;
-- a **Stax auto-fusion compiler** (`backend="musa_stax"`) and MUSA graph
-  capture on top of it;
-- every operator without a native kernel on the **host** through the generic
-  fallback, so a model runs end to end from the first day;
-- the device spelled `"musa"` (`tp.ones(3, device="musa")`).
-
-Native C++ sources and `.mu` device kernels compile against the installed SDK
-on first import and are cached under `~/.cache/tensorplay_extensions`.
-
-## Quick start
+This manual is also published at <https://www.tensorplay.cn/docs/backends/musa/>.
 
 ```python
 import tensorplay as tp
 import tensorplay_musa
 
-tensorplay_musa.load()
-tp.manual_seed(0)
-
-x = tp.randn(512, 512, device="musa", dtype=tp.float16)
-w = tp.randn(512, 512, device="musa", dtype=tp.float16)
-
-y = x @ w
-z = y.relu().softmax(-1)
-loss = z.sum()
-loss.backward()
-
-print(z.cpu().shape, float(loss.cpu()))
+x = tp.randn(64, 64, device="musa", dtype=tp.bfloat16)
+y = (x @ x.t()).relu().sum()
+print(y.item())
 ```
 
-## Where to go next
+## Key Pillars
 
-- [Installation](installation.md) — MUSA SDK, build knobs, verification
-- [Capabilities](capabilities.md) — what is native, what is fused, what falls
-  back
+- **Pure StableABI v1.0 runtime**: zero PyTorch `torch_patches/`, zero
+  `torchada` monkey-patching, wired `pinned_allocator` & `record_stream`,
+  `RTLD_GLOBAL` raw allocator ABI, and built-in **zero-host-fallback auditing**
+  (`count_host_fallbacks`, `forbid_host_fallbacks`).
+- **Arch-aware datacenter kernels**: explicit `mp_22` (`warp_size=128`) vs
+  `mp_31`/`mp_32` (`warp_size=32`, TME, SQMMA, native FP8) dispatch across
+  `muBLASLt`, `muDNN`, `muFFT`, `muSOLVER`, `muSPARSE`, and native `.mu` kernels.
+- **Two-stage hybrid compiler (`backend="musa"`)**: Stax Gen-3 (lazy
+  FlagTree/Triton-MUSA `mtgpu` + optional TileLang-MUSA, zero eager `torch`/
+  `triton` imports) paired with a multi-shape `MUSAGraph` cache sharing a
+  private `MemPool`.
+- **CMake + Ninja + `ccache` Build Acceleration ("磨刀")**: fast split-TU
+  incremental builds (`musa-dev-mp31`, `musa-dev-mp22`, `musa-release`),
+  deterministic content-hash `musify` staging, zero-frozen-depfile auditing,
+  and fast static/contract CI checks.
 
-Source, issues and releases live at
+## Where to Go Next
+
+- [Installation & Build](installation.md) — CMake presets, build acceleration,
+  and MUSA SDK setup
+- [Capabilities](capabilities.md) — runtime, memory/VMM, compiler, kernels,
+  distributed MCCL, and custom extensions
+- [Architecture & Benchmarks](architecture.md) — `torch_musa` surpass matrix,
+  verification tiers, and hardware acceptance gate
+
+Source, issues, and releases live at
 [ohtensorplay/tensorplay-musa](https://github.com/ohtensorplay/tensorplay-musa).

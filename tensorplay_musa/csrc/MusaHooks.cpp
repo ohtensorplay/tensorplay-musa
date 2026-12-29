@@ -1,26 +1,17 @@
-// Device-level hooks for the MUSA slot: device count, current device,
-// synchronization, peer-aware byte copies, pinned-pointer queries, and memory info.
+// Pure StableABI v1.0 device hooks for the MUSA PrivateUse1 slot:
+// device availability/count/current/set/sync, peer-aware byte copies,
+// memory info, pinned-pointer queries, pinned host allocator, and record_stream.
 
 #include <cstring>
 #include <exception>
 
 #include "MusaAllocator.h"
 #include "MusaRuntime.h"
-
-#if __has_include("tensorplay/stable/c_api.h")
 #include "tensorplay/stable/c_api.h"
-#define TP_MUSA_USE_STABLE_ABI 1
-#else
-#include "PrivateUse1Hooks.h"
-#define TP_MUSA_USE_STABLE_ABI 0
-#endif
 
 namespace tensorplay {
 namespace musa {
-
 namespace {
-
-#if TP_MUSA_USE_STABLE_ABI
 
 int32_t stable_is_available(void*) { return musa::device_count() > 0 ? 1 : 0; }
 int64_t stable_device_count(void*) { return musa::device_count(); }
@@ -102,77 +93,37 @@ int32_t stable_is_pinned_ptr(void*, const void* data) {
     return musa::is_pinned_host_ptr(data) ? 1 : 0;
 }
 
-const TP_DeviceHooksVTable g_stable_hooks = {
-    sizeof(TP_DeviceHooksVTable),
-    nullptr,
-    &stable_is_available,
-    &stable_device_count,
-    &stable_current_device,
-    &stable_set_device,
-    &stable_synchronize,
-    &stable_copy_bytes,
-    &stable_memory_info,
-    &stable_is_pinned_ptr,
-    nullptr,
-    nullptr,
-};
+void stable_record_stream(void*, int64_t device_index, void* data) {
+    if (data == nullptr) return;
+    try {
+        const int idx = device_index < 0 ? musa::current_device() : static_cast<int>(device_index);
+        musa::record_stream(data, musa::stream(idx));
+    } catch (...) {
+    }
+}
 
 struct MusaStableHooksRegistrar {
     MusaStableHooksRegistrar() {
-        (void)tp_stable_register_privateuse1_hooks(&g_stable_hooks);
+        static const TP_DeviceHooksVTable vtable = {
+            sizeof(TP_DeviceHooksVTable),
+            nullptr,
+            &stable_is_available,
+            &stable_device_count,
+            &stable_current_device,
+            &stable_set_device,
+            &stable_synchronize,
+            &stable_copy_bytes,
+            &stable_memory_info,
+            &stable_is_pinned_ptr,
+            musa::stable_pinned_allocator_vtable(),
+            &stable_record_stream,
+        };
+        (void)tp_stable_register_privateuse1_hooks(&vtable);
     }
 };
 
-MusaStableHooksRegistrar g_hooks_registrar;
-
-#else
-
-struct MusaHooks final : PrivateUse1HooksInterface {
-    bool is_available() const override { return device_count() > 0; }
-    int64_t device_count() const override { return musa::device_count(); }
-    int64_t current_device() const override { return musa::current_device(); }
-    void set_device(int64_t index) const override {
-        musa::set_device(static_cast<int>(index));
-    }
-    void synchronize(int64_t index) const override {
-        musa::synchronize(index < 0 ? musa::current_device() : static_cast<int>(index));
-    }
-
-    void copy_bytes(void* dst, const Device& dst_device, const void* src,
-                    const Device& src_device, size_t nbytes) const override {
-        const bool dst_musa = dst_device.is_privateuse1();
-        const bool src_musa = src_device.is_privateuse1();
-        if (dst_musa && src_musa) {
-            const int dst_index = index_of(dst_device);
-            const int src_index = index_of(src_device);
-            copy_peer_to_peer(dst, dst_index, src, src_index, nbytes);
-        } else if (dst_musa) {
-            copy_to_device(dst, src, nbytes, index_of(dst_device), false);
-        } else if (src_musa) {
-            copy_to_host(dst, src, nbytes, index_of(src_device), false);
-        } else {
-            std::memcpy(dst, src, nbytes);
-        }
-    }
-
-    std::pair<size_t, size_t> memory_info(int64_t index) const override {
-        DeviceGuard guard(index < 0 ? musa::current_device() : static_cast<int>(index));
-        size_t free_bytes = 0, total_bytes = 0;
-        TP_MUSA_CHECK(musaMemGetInfo(&free_bytes, &total_bytes));
-        return {free_bytes, total_bytes};
-    }
-
-    bool is_pinned_ptr(const void* data) const override {
-        return musa::is_pinned_host_ptr(data);
-    }
-};
-
-MusaHooks g_hooks;
-REGISTER_PRIVATEUSE1_HOOKS(&g_hooks);
-
-#endif
+[[maybe_unused]] MusaStableHooksRegistrar g_hooks_registrar;
 
 } // namespace
-
 } // namespace musa
 } // namespace tensorplay

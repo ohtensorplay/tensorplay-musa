@@ -6,7 +6,6 @@
 #include <optional>
 #include <vector>
 
-#include "CpuFallback.h"
 #include "Dispatcher.h"
 #include "MusaKernels.h"
 #include "tensorplay/ops/KernelSignatures.h"
@@ -47,13 +46,13 @@ Geo selection_geo(const Tensor& input, const Tensor& out) {
 Tensor index_select_kernel(const Tensor& self, int64_t dim, const Tensor& index) {
     if (!index_device_ok(self) || !index_device_ok(index) ||
         index_of(self.device()) != index_of(index.device()) || !index_dtype_ok(index.dtype())) {
-        return cpu_fallback::Kernel<"index_select", sig::index_select>::call(self, dim, index);
+        return audited_host_fallback<"index_select", sig::index_select>(self, dim, index);
     }
     const auto axis = normalize_dim(dim, self.dim());
     const auto code = dtype_code(self.dtype());
     const auto index_code = dtype_code(index.dtype());
     if (!axis || !code || !index_code || index.dim() != 1) {
-        return cpu_fallback::Kernel<"index_select", sig::index_select>::call(self, dim, index);
+        return audited_host_fallback<"index_select", sig::index_select>(self, dim, index);
     }
 
     const int index_device = index_of(self.device());
@@ -78,13 +77,13 @@ Tensor index_select_kernel(const Tensor& self, int64_t dim, const Tensor& index)
 Tensor gather_kernel(const Tensor& self, int64_t dim, const Tensor& index) {
     if (!index_device_ok(self) || !index_device_ok(index) ||
         index_of(self.device()) != index_of(index.device()) || !index_dtype_ok(index.dtype())) {
-        return cpu_fallback::Kernel<"gather", sig::gather>::call(self, dim, index);
+        return audited_host_fallback<"gather", sig::gather>(self, dim, index);
     }
     const auto axis = normalize_dim(dim, self.dim());
     const auto code = dtype_code(self.dtype());
     const auto index_code = dtype_code(index.dtype());
     if (!axis || !code || !index_code || index.dim() != self.dim()) {
-        return cpu_fallback::Kernel<"gather", sig::gather>::call(self, dim, index);
+        return audited_host_fallback<"gather", sig::gather>(self, dim, index);
     }
 
     const int index_device = index_of(self.device());
@@ -144,12 +143,12 @@ MaskScan scan_mask(const Tensor& mask, const Geo& g, int index) {
 Tensor masked_select_kernel(const Tensor& self, const Tensor& mask) {
     if (!index_device_ok(self) || !index_device_ok(mask) ||
         index_of(self.device()) != index_of(mask.device()) || !mask_dtype_ok(mask.dtype())) {
-        return cpu_fallback::Kernel<"masked_select", sig::masked_select>::call(self, mask);
+        return audited_host_fallback<"masked_select", sig::masked_select>(self, mask);
     }
     const auto code = dtype_code(self.dtype());
     const auto shape = checked_broadcast(self.sizes().vec(), mask.sizes().vec());
     if (!code || !shape) {
-        return cpu_fallback::Kernel<"masked_select", sig::masked_select>::call(self, mask);
+        return audited_host_fallback<"masked_select", sig::masked_select>(self, mask);
     }
 
     const int index = index_of(self.device());
@@ -174,13 +173,13 @@ Tensor masked_scatter_kernel(const Tensor& self, const Tensor& mask, const Tenso
         index_of(self.device()) != index_of(mask.device()) ||
         index_of(self.device()) != index_of(source.device()) ||
         !mask_dtype_ok(mask.dtype()) || source.dtype() != self.dtype()) {
-        return cpu_fallback::Kernel<"masked_scatter", sig::masked_scatter>::call(self, mask,
+        return audited_host_fallback<"masked_scatter", sig::masked_scatter>(self, mask,
                                                                                  source);
     }
     const auto code = dtype_code(self.dtype());
     const auto shape = checked_broadcast(self.sizes().vec(), mask.sizes().vec());
     if (!code || !shape || *shape != self.sizes().vec()) {
-        return cpu_fallback::Kernel<"masked_scatter", sig::masked_scatter>::call(self, mask,
+        return audited_host_fallback<"masked_scatter", sig::masked_scatter>(self, mask,
                                                                                  source);
     }
 
@@ -268,14 +267,14 @@ std::optional<Tensor> scatter_native(const Tensor& self, int64_t dim, const Tens
 Tensor scatter_src_kernel(const Tensor& self, int64_t dim, const Tensor& index,
                           const Tensor& src) {
     if (auto r = scatter_native(self, dim, index, src, false)) return *r;
-    return cpu_fallback::Kernel<"scatter.src", sig::scatter__src>::call(self, dim, index, src);
+    return audited_host_fallback<"scatter.src", sig::scatter__src>(self, dim, index, src);
 }
 
 Tensor scatter_value_kernel(const Tensor& self, int64_t dim, const Tensor& index,
                             const Scalar& value) {
     const Tensor full = Tensor::full({}, value, self.dtype(), self.device());
     if (auto r = scatter_native(self, dim, index, full, false)) return *r;
-    return cpu_fallback::Kernel<"scatter.value", sig::scatter__value>::call(self, dim, index,
+    return audited_host_fallback<"scatter.value", sig::scatter__value>(self, dim, index,
                                                                              value);
 }
 
@@ -285,7 +284,7 @@ Tensor& scatter_inplace_src_kernel(Tensor& self, int64_t dim, const Tensor& inde
         self.copy_(*r);
         return self;
     }
-    return cpu_fallback::Kernel<"scatter_.src", sig::scatter___src>::call(self, dim, index,
+    return audited_host_fallback<"scatter_.src", sig::scatter___src>(self, dim, index,
                                                                           src);
 }
 
@@ -296,14 +295,14 @@ Tensor& scatter_inplace_value_kernel(Tensor& self, int64_t dim, const Tensor& in
         self.copy_(*r);
         return self;
     }
-    return cpu_fallback::Kernel<"scatter_.value", sig::scatter___value>::call(self, dim, index,
+    return audited_host_fallback<"scatter_.value", sig::scatter___value>(self, dim, index,
                                                                               value);
 }
 
 Tensor scatter_add_kernel(const Tensor& self, int64_t dim, const Tensor& index,
                           const Tensor& src) {
     if (auto r = scatter_native(self, dim, index, src, true)) return *r;
-    return cpu_fallback::Kernel<"scatter_add", sig::scatter_add>::call(self, dim, index, src);
+    return audited_host_fallback<"scatter_add", sig::scatter_add>(self, dim, index, src);
 }
 
 Tensor& scatter_add_inplace_kernel(Tensor& self, int64_t dim, const Tensor& index,
@@ -312,7 +311,7 @@ Tensor& scatter_add_inplace_kernel(Tensor& self, int64_t dim, const Tensor& inde
         self.copy_(*r);
         return self;
     }
-    return cpu_fallback::Kernel<"scatter_add_", sig::scatter_add_>::call(self, dim, index,
+    return audited_host_fallback<"scatter_add_", sig::scatter_add_>(self, dim, index,
                                                                          src);
 }
 
@@ -390,7 +389,7 @@ std::optional<Tensor> dim_index_native(const Tensor& self, int64_t dim, const Te
 Tensor index_add_kernel(const Tensor& self, int64_t dim, const Tensor& index,
                         const Tensor& source) {
     if (auto r = dim_index_native(self, dim, index, source, 1)) return *r;
-    return cpu_fallback::Kernel<"index_add", sig::index_add>::call(self, dim, index, source);
+    return audited_host_fallback<"index_add", sig::index_add>(self, dim, index, source);
 }
 
 Tensor& index_add_inplace_kernel(Tensor& self, int64_t dim, const Tensor& index,
@@ -399,13 +398,13 @@ Tensor& index_add_inplace_kernel(Tensor& self, int64_t dim, const Tensor& index,
         self.copy_(*r);
         return self;
     }
-    return cpu_fallback::Kernel<"index_add_", sig::index_add_>::call(self, dim, index, source);
+    return audited_host_fallback<"index_add_", sig::index_add_>(self, dim, index, source);
 }
 
 Tensor index_copy_kernel(const Tensor& self, int64_t dim, const Tensor& index,
                          const Tensor& source) {
     if (auto r = dim_index_native(self, dim, index, source, 0)) return *r;
-    return cpu_fallback::Kernel<"index_copy", sig::index_copy>::call(self, dim, index, source);
+    return audited_host_fallback<"index_copy", sig::index_copy>(self, dim, index, source);
 }
 
 Tensor& index_copy_inplace_kernel(Tensor& self, int64_t dim, const Tensor& index,
@@ -414,7 +413,7 @@ Tensor& index_copy_inplace_kernel(Tensor& self, int64_t dim, const Tensor& index
         self.copy_(*r);
         return self;
     }
-    return cpu_fallback::Kernel<"index_copy_", sig::index_copy_>::call(self, dim, index,
+    return audited_host_fallback<"index_copy_", sig::index_copy_>(self, dim, index,
                                                                        source);
 }
 
@@ -451,18 +450,18 @@ std::optional<Tensor> index_fill_native(const Tensor& self, int64_t dim, const T
 Tensor index_fill_scalar_kernel(const Tensor& self, int64_t dim, const Tensor& index,
                                 const Scalar& value) {
     if (auto r = index_fill_native(self, dim, index, value)) return *r;
-    return cpu_fallback::Kernel<"index_fill.Scalar", sig::index_fill__Scalar>::call(
+    return audited_host_fallback<"index_fill.Scalar", sig::index_fill__Scalar>(
         self, dim, index, value);
 }
 
 Tensor index_fill_tensor_kernel(const Tensor& self, int64_t dim, const Tensor& index,
                                 const Tensor& value) {
     if (value.dim() != 0) {
-        return cpu_fallback::Kernel<"index_fill.Tensor", sig::index_fill__Tensor>::call(
+        return audited_host_fallback<"index_fill.Tensor", sig::index_fill__Tensor>(
             self, dim, index, value);
     }
     if (auto r = index_fill_native(self, dim, index, value.item())) return *r;
-    return cpu_fallback::Kernel<"index_fill.Tensor", sig::index_fill__Tensor>::call(
+    return audited_host_fallback<"index_fill.Tensor", sig::index_fill__Tensor>(
         self, dim, index, value);
 }
 
@@ -472,7 +471,7 @@ Tensor& index_fill_scalar_inplace_kernel(Tensor& self, int64_t dim, const Tensor
         self.copy_(*r);
         return self;
     }
-    return cpu_fallback::Kernel<"index_fill_.Scalar", sig::index_fill___Scalar>::call(
+    return audited_host_fallback<"index_fill_.Scalar", sig::index_fill___Scalar>(
         self, dim, index, value);
 }
 
@@ -484,19 +483,19 @@ Tensor& index_fill_tensor_inplace_kernel(Tensor& self, int64_t dim, const Tensor
             return self;
         }
     }
-    return cpu_fallback::Kernel<"index_fill_.Tensor", sig::index_fill___Tensor>::call(
+    return audited_host_fallback<"index_fill_.Tensor", sig::index_fill___Tensor>(
         self, dim, index, value);
 }
 
 Tensor take_kernel(const Tensor& self, const Tensor& index) {
     if (!index_device_ok(self) || !index_device_ok(index) ||
         index_of(self.device()) != index_of(index.device()) || !index_dtype_ok(index.dtype())) {
-        return cpu_fallback::Kernel<"take", sig::take>::call(self, index);
+        return audited_host_fallback<"take", sig::take>(self, index);
     }
     const auto code = dtype_code(self.dtype());
     const auto index_code = dtype_code(index.dtype());
     if (!code || !index_code) {
-        return cpu_fallback::Kernel<"take", sig::take>::call(self, index);
+        return audited_host_fallback<"take", sig::take>(self, index);
     }
 
     const int index_device = index_of(self.device());

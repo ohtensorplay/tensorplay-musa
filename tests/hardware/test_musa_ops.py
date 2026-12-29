@@ -8,11 +8,13 @@ import os
 
 import pytest
 
+from tests.conftest import has_real_musa_sdk
+
+if not has_real_musa_sdk():
+    pytest.skip("Real MUSA SDK and MTT GPU required (hardware tier)", allow_module_level=True)
+
 tp = pytest.importorskip("tensorplay")
 tensorplay_musa = pytest.importorskip("tensorplay_musa")
-
-if not tensorplay_musa.available():
-    pytest.skip("MUSA SDK not installed", allow_module_level=True)
 
 tensorplay_musa.load()
 if not tp.musa.is_available():

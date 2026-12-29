@@ -20,21 +20,6 @@
 namespace tensorplay {
 namespace musa {
 
-extern "C" {
-int tp_musa_rms_norm_fwd(const void* x, const void* w, void* y, float* rstd, int dtype,
-                         int64_t rows, int64_t cols, float eps, musaStream_t s);
-int tp_musa_rms_norm_bwd(const void* dy, const void* x, const void* w, const float* rstd, void* dx,
-                         float* dw_f32, int dtype, int64_t rows, int64_t cols, int need_dx,
-                         int need_dw, musaStream_t s);
-int tp_musa_rope(const void* input, const void* cos_t, const void* sin_t, void* output,
-                 int dtype, int table_dtype, int64_t pairs, int64_t tokens, int64_t half_dim,
-                 int64_t table_rows, int64_t position_offset, musaStream_t s);
-int tp_musa_silu_mul(const void* gate, const void* up, void* out, int dtype, int64_t n,
-                     musaStream_t s);
-int tp_musa_silu_and_mul(const void* input, void* out, int dtype, int64_t rows, int64_t d,
-                         musaStream_t s);
-}
-
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -347,7 +332,7 @@ Tensor make_causal_bias(int64_t lq, int64_t lk, DType dtype, int index) {
 
 Tensor math_sdpa_fwd(const Tensor& q, const Tensor& k, const Tensor& v,
                      const std::optional<Tensor>& attn_mask, double dropout_p, bool is_causal,
-                     double scale) {
+                     double scale, std::optional<double> softcap) {
     const int index = index_of(q.device());
     // Compute attention scores in float32 for numerical stability on fp16/bf16.
     const bool upcast = (q.dtype() == DType::Float16 || q.dtype() == DType::BFloat16);
@@ -356,6 +341,10 @@ Tensor math_sdpa_fwd(const Tensor& q, const Tensor& k, const Tensor& v,
     Tensor vf = upcast ? to_dtype(v, DType::Float32) : v;
 
     Tensor scores = qf.matmul(kf.transpose(-2, -1)).mul(Scalar(scale));
+    if (softcap.has_value() && *softcap > 0.0) {
+        const double sc = *softcap;
+        scores = scores.div(Scalar(sc)).tanh().mul(Scalar(sc));
+    }
     if (is_causal) {
         Tensor bias = make_causal_bias(q.size(-2), k.size(-2), scores.dtype(), index);
         scores = scores.add(bias);
@@ -384,25 +373,30 @@ Tensor math_sdpa_fwd(const Tensor& q, const Tensor& k, const Tensor& v,
 
 Tensor sdpa_kernel(const Tensor& query, const Tensor& key, const Tensor& value,
                    const std::optional<Tensor>& attn_mask, double dropout_p, bool is_causal,
-                   std::optional<double> scale, bool enable_gqa) {
+                   std::optional<double> scale, bool enable_gqa,
+                   std::optional<double> softcap) {
     const double s = scale.value_or(1.0 / std::sqrt(static_cast<double>(query.size(-1))));
     Tensor k_eff = (enable_gqa && query.dim() == 4) ? repeat_kv_for_gqa(key, query.size(1)) : key;
     Tensor v_eff = (enable_gqa && query.dim() == 4) ? repeat_kv_for_gqa(value, query.size(1)) : value;
 
     const bool has_mask = attn_mask.has_value() && attn_mask->defined();
-    if (!has_mask && dropout_p == 0.0) {
+    const bool has_softcap = softcap.has_value() && *softcap > 0.0;
+    if (!has_mask && !has_softcap && dropout_p == 0.0 &&
+        (flash_sdp_enabled() || mem_efficient_sdp_enabled())) {
         Tensor out, lse;
         if (try_mudnn_flash_sdpa_fwd(query, k_eff, v_eff, s, is_causal, false, &out, &lse)) {
             return out;
         }
     }
-    return math_sdpa_fwd(query, k_eff, v_eff, attn_mask, dropout_p, is_causal, s);
+    TP_CHECK(math_sdp_enabled(),
+             "MUSA SDPA: FlashAttention was ineligible or disabled and math SDP is disabled");
+    return math_sdpa_fwd(query, k_eff, v_eff, attn_mask, dropout_p, is_causal, s, softcap);
 }
 
 std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel(
     const Tensor& grad_output, const Tensor& query, const Tensor& key, const Tensor& value,
     const std::optional<Tensor>& attn_mask, double dropout_p, bool is_causal,
-    std::optional<double> scale, bool enable_gqa) {
+    std::optional<double> scale, bool enable_gqa, std::optional<double> softcap) {
     const double s = scale.value_or(1.0 / std::sqrt(static_cast<double>(query.size(-1))));
     const int64_t h_q = query.dim() == 4 ? query.size(1) : 1;
     const int64_t h_kv = key.dim() == 4 ? key.size(1) : 1;
@@ -411,9 +405,11 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel(
     Tensor v_eff = gqa ? repeat_kv_for_gqa(value, h_q) : value;
 
     const bool has_mask = attn_mask.has_value() && attn_mask->defined();
+    const bool has_softcap = softcap.has_value() && *softcap > 0.0;
     Tensor dq, dk, dv;
     bool used_flash = false;
-    if (!has_mask && dropout_p == 0.0) {
+    if (!has_mask && !has_softcap && dropout_p == 0.0 &&
+        (flash_sdp_enabled() || mem_efficient_sdp_enabled())) {
         Tensor out, lse;
         if (try_mudnn_flash_sdpa_fwd(query, k_eff, v_eff, s, is_causal, true, &out, &lse) &&
             try_mudnn_flash_sdpa_bwd(grad_output, query, k_eff, v_eff, out, lse, s, is_causal,
@@ -422,6 +418,8 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel(
         }
     }
     if (!used_flash) {
+        TP_CHECK(math_sdp_enabled(),
+                 "MUSA SDPA backward: FlashAttention ineligible/disabled and math SDP disabled");
         const int index = index_of(query.device());
         const bool upcast =
             (query.dtype() == DType::Float16 || query.dtype() == DType::BFloat16);
@@ -431,6 +429,12 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel(
         Tensor dof = upcast ? to_dtype(grad_output, DType::Float32) : grad_output;
 
         Tensor scores = qf.matmul(kf.transpose(-2, -1)).mul(Scalar(s));
+        Tensor tanh_val;
+        if (has_softcap) {
+            const double sc = *softcap;
+            tanh_val = scores.div(Scalar(sc)).tanh();
+            scores = tanh_val.mul(Scalar(sc));
+        }
         if (is_causal) {
             scores = scores.add(make_causal_bias(query.size(-2), k_eff.size(-2), scores.dtype(), index));
         }
@@ -451,7 +455,12 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_kernel(
         Tensor dprobs = dof.matmul(vf.transpose(-2, -1));
         // Softmax backward: dscores = probs * (dprobs - sum(dprobs * probs, dim=-1, keepdim=True))
         Tensor sum_dp = dprobs.mul(probs).sum({-1}, true);
-        Tensor dscores = probs.mul(dprobs.sub(sum_dp)).mul(Scalar(s));
+        Tensor dscores = probs.mul(dprobs.sub(sum_dp));
+        if (has_softcap) {
+            Tensor one_minus_t2 = tanh_val.mul(tanh_val).neg().add(Scalar(1.0));
+            dscores = dscores.mul(one_minus_t2);
+        }
+        dscores = dscores.mul(Scalar(s));
         Tensor dqf = dscores.matmul(kf);
         Tensor dkf = dscores.transpose(-2, -1).matmul(qf);
         dq = upcast ? to_dtype(dqf, query.dtype()) : dqf;
@@ -473,9 +482,12 @@ std::tuple<Tensor, Tensor> sdpa_with_lse_kernel(const Tensor& query, const Tenso
     (void)impl;
     const double s = 1.0 / std::sqrt(static_cast<double>(query.size(-1)));
     Tensor out, lse;
-    if (try_mudnn_flash_sdpa_fwd(query, key, value, s, is_causal, true, &out, &lse)) {
+    if ((flash_sdp_enabled() || mem_efficient_sdp_enabled()) &&
+        try_mudnn_flash_sdpa_fwd(query, key, value, s, is_causal, true, &out, &lse)) {
         return {out, lse};
     }
+    TP_CHECK(math_sdp_enabled(),
+             "MUSA SDPA (with lse): FlashAttention ineligible/disabled and math SDP disabled");
     const int index = index_of(query.device());
     const bool upcast = (query.dtype() == DType::Float16 || query.dtype() == DType::BFloat16);
     Tensor qf = upcast ? to_dtype(query, DType::Float32) : query;
@@ -502,12 +514,13 @@ std::tuple<Tensor, Tensor, Tensor> sdpa_backward_with_lse_kernel(
     (void)impl;
     const double s = 1.0 / std::sqrt(static_cast<double>(query.size(-1)));
     Tensor dq, dk, dv;
-    if (try_mudnn_flash_sdpa_bwd(grad_output, query, key, value, output, logsumexp, s, is_causal,
+    if ((flash_sdp_enabled() || mem_efficient_sdp_enabled()) &&
+        try_mudnn_flash_sdpa_bwd(grad_output, query, key, value, output, logsumexp, s, is_causal,
                                  &dq, &dk, &dv)) {
         return {dq, dk, dv};
     }
     return sdpa_backward_kernel(grad_output, query, key, value, std::nullopt, 0.0, is_causal, s,
-                                false);
+                                false, std::nullopt);
 }
 
 namespace sig = kernel_signatures;

@@ -9,8 +9,6 @@
 #include <memory>
 #include <mutex>
 
-#include "MusaAllocator.h"
-
 namespace tensorplay {
 namespace musa {
 
@@ -23,9 +21,14 @@ std::mutex g_stream_lock;
 
 std::array<std::unique_ptr<DeviceProperties>, kMaxDevices> g_props{};
 std::array<std::once_flag, kMaxDevices> g_props_once{};
+std::array<std::unique_ptr<ArchCaps>, kMaxDevices> g_caps{};
+std::array<std::once_flag, kMaxDevices> g_caps_once{};
 
 std::atomic<bool> g_allow_tf32_blas{true};
 std::atomic<bool> g_allow_tf32_dnn{true};
+std::atomic<bool> g_flash_sdp{true};
+std::atomic<bool> g_mem_efficient_sdp{true};
+std::atomic<bool> g_math_sdp{true};
 
 struct ThreadStreams {
     std::array<musaStream_t, kMaxDevices> current{};
@@ -94,6 +97,27 @@ std::pair<int, int> capability(int index) {
     return {p.major, p.minor};
 }
 
+const ArchCaps& arch_caps(int index) {
+    check_index(index);
+    std::call_once(g_caps_once[index], [index] {
+        const auto& p = device_properties(index);
+        auto caps = std::make_unique<ArchCaps>();
+        const int64_t code = static_cast<int64_t>(p.major) * 10 + static_cast<int64_t>(p.minor);
+        caps->arch_code = code;
+        // MTT S4000 (mp_22) uses 128-lane warps; S5000/PH1 (mp_31+) uses 32-lane warps
+        // with native TME, SQMMA, and FP8 Tensor Cores.
+        caps->warp_size = p.warp_size > 0 ? p.warp_size : (code >= 31 ? 32 : 128);
+        caps->has_bf16 = code >= 22;
+        caps->has_tf32 = code >= 22;
+        caps->has_fp8 = code >= 31;
+        caps->has_tme = code >= 31;
+        caps->has_sqmma = code >= 31;
+        caps->has_vmm = is_vmm_supported(index);
+        g_caps[index] = std::move(caps);
+    });
+    return *g_caps[index];
+}
+
 int index_of(const Device& device) {
     return device.index() < 0 ? current_device() : static_cast<int>(device.index());
 }
@@ -127,6 +151,27 @@ void set_allow_tf32_blas(bool enabled) noexcept {
 bool allow_tf32_dnn() noexcept { return g_allow_tf32_dnn.load(std::memory_order_relaxed); }
 void set_allow_tf32_dnn(bool enabled) noexcept {
     g_allow_tf32_dnn.store(enabled, std::memory_order_relaxed);
+}
+bool flash_sdp_enabled() noexcept { return g_flash_sdp.load(std::memory_order_relaxed); }
+void set_flash_sdp_enabled(bool enabled) noexcept {
+    g_flash_sdp.store(enabled, std::memory_order_relaxed);
+}
+bool mem_efficient_sdp_enabled() noexcept {
+    return g_mem_efficient_sdp.load(std::memory_order_relaxed);
+}
+void set_mem_efficient_sdp_enabled(bool enabled) noexcept {
+    g_mem_efficient_sdp.store(enabled, std::memory_order_relaxed);
+}
+bool math_sdp_enabled() noexcept { return g_math_sdp.load(std::memory_order_relaxed); }
+void set_math_sdp_enabled(bool enabled) noexcept {
+    g_math_sdp.store(enabled, std::memory_order_relaxed);
+}
+
+void flush_launches(int index) {
+    if (index >= 0 && index < device_count()) {
+        // Direct MUSA launches are already enqueued on the active stream.
+        (void)stream(index);
+    }
 }
 
 DeviceGuard::DeviceGuard(int index) : previous_(current_device()), current_(index) {
@@ -312,9 +357,21 @@ void copy_peer_to_peer(void* dst, int dst_index, const void* src, int src_index,
     }
     DeviceGuard guard(dst_index);
     musaStream_t s = stream(dst_index);
+    // Keep peer-to-peer DMA asynchronous on the destination stream; order
+    // against source work via a lightweight non-timing event when streams differ.
+    musaStream_t src_stream = stream(src_index);
+    musaEvent_t ev = nullptr;
+    {
+        DeviceGuard src_guard(src_index);
+        if (musaEventCreateWithFlags(&ev, musaEventDisableTiming) == musaSuccess) {
+            if (musaEventRecord(ev, src_stream) == musaSuccess) {
+                (void)musaStreamWaitEvent(s, ev, 0);
+            }
+            musaEventDestroy(ev);
+        }
+    }
     musaError_t st = musaMemcpyPeerAsync(dst, dst_index, src, src_index, nbytes, s);
     if (st == musaSuccess) {
-        TP_MUSA_CHECK(musaStreamSynchronize(s));
         return;
     }
     (void)musaGetLastError();

@@ -1,6 +1,6 @@
 """High-performance MUSA specialized ops:
-  - ``flash_attn_varlen``: muDNN variable-length FlashAttention (forward + backward)
-  - ``csr_spmm``: muSPARSE CSR sparse-matrix x dense-matrix multiplication
+  - ``flash_attn_varlen``: native muDNN variable-length FlashAttention (fwd + bwd)
+  - ``csr_spmm``: native muSPARSE CSR sparse-matrix x dense-matrix multiplication
   - ``grouped_mm`` / ``scaled_mm`` / ``addmm_activation``: MoE & fused GEMM helpers
 """
 
@@ -30,31 +30,13 @@ _DTYPE_CODE = {
 }
 
 
-def _varlen_math_fwd(
-    q: tp.Tensor,
-    k: tp.Tensor,
-    v: tp.Tensor,
-    cu_q: tp.Tensor,
-    cu_k: tp.Tensor,
-    is_causal: bool,
-    scale: float,
-) -> tp.Tensor:
-    cu_q_list = cu_q.cpu().tolist()
-    cu_k_list = cu_k.cpu().tolist()
-    outs = []
-    for b in range(len(cu_q_list) - 1):
-        qs, qe = int(cu_q_list[b]), int(cu_q_list[b + 1])
-        ks, ke = int(cu_k_list[b]), int(cu_k_list[b + 1])
-        if qe == qs:
-            continue
-        qb = q[qs:qe].transpose(0, 1).unsqueeze(0)  # [1, H, Lq, D]
-        kb = k[ks:ke].transpose(0, 1).unsqueeze(0)  # [1, H, Lk, D]
-        vb = v[ks:ke].transpose(0, 1).unsqueeze(0)
-        ob = tp.nn.functional.scaled_dot_product_attention(
-            qb, kb, vb, is_causal=is_causal, scale=scale
-        )
-        outs.append(ob.squeeze(0).transpose(0, 1))
-    return tp.cat(outs, dim=0) if outs else tp.empty_like(q)
+def _last_error(default: str) -> str:
+    raw = _library().tp_musa_last_error()
+    if raw:
+        text = raw.decode("utf-8", "replace").strip()
+        if text:
+            return text
+    return default
 
 
 class _FlashAttnVarlenFn(tp.autograd.Function):
@@ -74,45 +56,55 @@ class _FlashAttnVarlenFn(tp.autograd.Function):
         qc = q.contiguous()
         kc = k.contiguous()
         vc = v.contiguous()
+        if qc.device.type != "musa":
+            raise ValueError(
+                f"flash_attn_varlen requires MUSA tensors, got {qc.device.type}"
+            )
         cu_q = cu_seqlens_q.to(dtype=tp.int32, device=qc.device).contiguous()
         cu_k = cu_seqlens_k.to(dtype=tp.int32, device=qc.device).contiguous()
 
         total_q, num_heads, head_dim = qc.shape
         total_k = kc.shape[0]
         batch_size = int(cu_q.shape[0]) - 1
-        out = tp.empty_like(qc)
-        lse = tp.empty((batch_size, num_heads, max_seqlen_q), dtype=tp.float32, device=qc.device)
-
         dt_code = _DTYPE_CODE.get(qc.dtype, -1)
-        rc = -1
-        if dt_code in (2, 3) and head_dim <= 256 and (head_dim % 8 == 0):
-            rc = _library().tp_musa_flash_attn_varlen_fwd(
-                qc.device.index,
-                dt_code,
-                int(total_q),
-                int(total_k),
-                int(batch_size),
-                int(num_heads),
-                int(head_dim),
-                int(max_seqlen_q),
-                int(max_seqlen_k),
-                float(scale),
-                1 if is_causal else 0,
-                1 if (q.requires_grad or k.requires_grad or v.requires_grad) else 0,
-                ctypes.c_size_t(int(qc.data_ptr())),
-                ctypes.c_size_t(int(kc.data_ptr())),
-                ctypes.c_size_t(int(vc.data_ptr())),
-                ctypes.c_size_t(int(cu_q.data_ptr())),
-                ctypes.c_size_t(int(cu_k.data_ptr())),
-                ctypes.c_size_t(int(out.data_ptr())),
-                ctypes.c_size_t(int(lse.data_ptr())),
+        if dt_code not in (2, 3) or head_dim > 256 or (head_dim % 8 != 0):
+            raise ValueError(
+                "flash_attn_varlen requires fp16/bf16 and head_dim <= 256 "
+                f"(multiple of 8), got dtype={qc.dtype}, head_dim={head_dim}"
             )
 
+        out = tp.empty_like(qc)
+        lse = tp.empty(
+            (batch_size, num_heads, max_seqlen_q),
+            dtype=tp.float32,
+            device=qc.device,
+        )
+        rc = _library().tp_musa_flash_attn_varlen_fwd(
+            qc.device.index,
+            dt_code,
+            int(total_q),
+            int(total_k),
+            int(batch_size),
+            int(num_heads),
+            int(head_dim),
+            int(max_seqlen_q),
+            int(max_seqlen_k),
+            float(scale),
+            1 if is_causal else 0,
+            1 if (q.requires_grad or k.requires_grad or v.requires_grad) else 0,
+            ctypes.c_size_t(int(qc.data_ptr())),
+            ctypes.c_size_t(int(kc.data_ptr())),
+            ctypes.c_size_t(int(vc.data_ptr())),
+            ctypes.c_size_t(int(cu_q.data_ptr())),
+            ctypes.c_size_t(int(cu_k.data_ptr())),
+            ctypes.c_size_t(int(out.data_ptr())),
+            ctypes.c_size_t(int(lse.data_ptr())),
+        )
         if rc != 0:
-            out = _varlen_math_fwd(qc, kc, vc, cu_q, cu_k, is_causal, scale)
-            ctx.used_mudnn = False
-        else:
-            ctx.used_mudnn = True
+            raise RuntimeError(
+                f"muDNN flash_attn_varlen forward failed: "
+                f"{_last_error('kernel error')}"
+            )
 
         ctx.save_for_backward(qc, kc, vc, out, lse, cu_q, cu_k)
         ctx.max_seqlen_q = max_seqlen_q
@@ -128,61 +120,40 @@ class _FlashAttnVarlenFn(tp.autograd.Function):
         total_q, num_heads, head_dim = qc.shape
         total_k = kc.shape[0]
         batch_size = int(cu_q.shape[0]) - 1
-        dt_code = _DTYPE_CODE.get(qc.dtype, -1)
+        dt_code = _DTYPE_CODE[qc.dtype]
 
-        if ctx.used_mudnn and dt_code in (2, 3):
-            dq = tp.empty_like(qc)
-            dk = tp.empty_like(kc)
-            dv = tp.empty_like(vc)
-            rc = _library().tp_musa_flash_attn_varlen_bwd(
-                qc.device.index,
-                dt_code,
-                int(total_q),
-                int(total_k),
-                int(batch_size),
-                int(num_heads),
-                int(head_dim),
-                int(ctx.max_seqlen_q),
-                int(ctx.max_seqlen_k),
-                float(ctx.scale),
-                1 if ctx.is_causal else 0,
-                ctypes.c_size_t(int(doc.data_ptr())),
-                ctypes.c_size_t(int(qc.data_ptr())),
-                ctypes.c_size_t(int(kc.data_ptr())),
-                ctypes.c_size_t(int(vc.data_ptr())),
-                ctypes.c_size_t(int(out.data_ptr())),
-                ctypes.c_size_t(int(lse.data_ptr())),
-                ctypes.c_size_t(int(cu_q.data_ptr())),
-                ctypes.c_size_t(int(cu_k.data_ptr())),
-                ctypes.c_size_t(int(dq.data_ptr())),
-                ctypes.c_size_t(int(dk.data_ptr())),
-                ctypes.c_size_t(int(dv.data_ptr())),
+        dq = tp.empty_like(qc)
+        dk = tp.empty_like(kc)
+        dv = tp.empty_like(vc)
+        rc = _library().tp_musa_flash_attn_varlen_bwd(
+            qc.device.index,
+            dt_code,
+            int(total_q),
+            int(total_k),
+            int(batch_size),
+            int(num_heads),
+            int(head_dim),
+            int(ctx.max_seqlen_q),
+            int(ctx.max_seqlen_k),
+            float(ctx.scale),
+            1 if ctx.is_causal else 0,
+            ctypes.c_size_t(int(doc.data_ptr())),
+            ctypes.c_size_t(int(qc.data_ptr())),
+            ctypes.c_size_t(int(kc.data_ptr())),
+            ctypes.c_size_t(int(vc.data_ptr())),
+            ctypes.c_size_t(int(out.data_ptr())),
+            ctypes.c_size_t(int(lse.data_ptr())),
+            ctypes.c_size_t(int(cu_q.data_ptr())),
+            ctypes.c_size_t(int(cu_k.data_ptr())),
+            ctypes.c_size_t(int(dq.data_ptr())),
+            ctypes.c_size_t(int(dk.data_ptr())),
+            ctypes.c_size_t(int(dv.data_ptr())),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"muDNN flash_attn_varlen backward failed: "
+                f"{_last_error('kernel error')}"
             )
-            if rc == 0:
-                return dq, dk, dv, None, None, None, None, None, None
-
-        # Autograd math fallback per sequence.
-        cu_q_list = cu_q.cpu().tolist()
-        cu_k_list = cu_k.cpu().tolist()
-        dq = tp.zeros_like(qc)
-        dk = tp.zeros_like(kc)
-        dv = tp.zeros_like(vc)
-        with tp.enable_grad():
-            for b in range(batch_size):
-                qs, qe = int(cu_q_list[b]), int(cu_q_list[b + 1])
-                ks, ke = int(cu_k_list[b]), int(cu_k_list[b + 1])
-                if qe == qs:
-                    continue
-                qb = qc[qs:qe].detach().transpose(0, 1).unsqueeze(0).requires_grad_(True)
-                kb = kc[ks:ke].detach().transpose(0, 1).unsqueeze(0).requires_grad_(True)
-                vb = vc[ks:ke].detach().transpose(0, 1).unsqueeze(0).requires_grad_(True)
-                ob = tp.nn.functional.scaled_dot_product_attention(
-                    qb, kb, vb, is_causal=ctx.is_causal, scale=ctx.scale
-                )
-                ob.backward(doc[qs:qe].transpose(0, 1).unsqueeze(0))
-                dq[qs:qe].copy_(qb.grad.squeeze(0).transpose(0, 1))
-                dk[ks:ke].copy_(kb.grad.squeeze(0).transpose(0, 1))
-                dv[ks:ke].copy_(vb.grad.squeeze(0).transpose(0, 1))
         return dq, dk, dv, None, None, None, None, None, None
 
 
@@ -197,18 +168,22 @@ def flash_attn_varlen(
     is_causal: bool = False,
     softmax_scale: Optional[float] = None,
 ) -> tp.Tensor:
-    """Variable-length FlashAttention via muDNN FlashVarlen (supports autograd).
-
-    Parameters
-    ----------
-    q : Tensor of shape ``(total_q, num_heads, head_dim)`` on MUSA
-    k, v : Tensors of shape ``(total_k, num_heads, head_dim)`` on MUSA
-    cu_seqlens_q, cu_seqlens_k : 1-D int32 cumulative sequence lengths ``(B + 1,)``
-    max_seqlen_q, max_seqlen_k : maximum query / key sequence lengths in the batch
-    """
-    scale = float(softmax_scale) if softmax_scale is not None else (1.0 / math.sqrt(q.shape[-1]))
+    """Variable-length FlashAttention via native muDNN FlashVarlen (zero host sync)."""
+    scale = (
+        float(softmax_scale)
+        if softmax_scale is not None
+        else (1.0 / math.sqrt(q.shape[-1]))
+    )
     return _FlashAttnVarlenFn.apply(
-        q, k, v, cu_seqlens_q, cu_seqlens_k, int(max_seqlen_q), int(max_seqlen_k), bool(is_causal), scale
+        q,
+        k,
+        v,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        int(max_seqlen_q),
+        int(max_seqlen_k),
+        bool(is_causal),
+        scale,
     )
 
 
@@ -222,7 +197,9 @@ def csr_spmm(
     """Sparse CSR @ Dense matrix product executed natively via muSPARSE."""
     m, k = int(shape[0]), int(shape[1])
     if dense.dim() != 2 or dense.shape[0] != k:
-        raise ValueError(f"csr_spmm: dense shape {tuple(dense.shape)} incompatible with k={k}")
+        raise ValueError(
+            f"csr_spmm: dense shape {tuple(dense.shape)} incompatible with k={k}"
+        )
     n = int(dense.shape[1])
     dev = values.device
     if dev.type != "musa":
@@ -255,7 +232,7 @@ def csr_spmm(
         ctypes.c_size_t(int(out.data_ptr())),
     )
     if rc != 0:
-        raise RuntimeError("muSPARSE csr_spmm failed")
+        raise RuntimeError(f"muSPARSE csr_spmm failed: {_last_error('kernel error')}")
     return out
 
 
@@ -280,7 +257,7 @@ def scaled_mm(
     out_dtype: Optional[tp.dtype] = None,
     use_fast_accum: bool = False,
 ) -> tp.Tensor:
-    """FP8 / INT8 scaled GEMM (native muBLASLt FP8 with device TensorCore fallback)."""
+    """FP8 / INT8 scaled GEMM (native muBLASLt FP8 on mp_31+ with device TC fallback)."""
     return tp.ops.tp._scaled_mm(
         a, b, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum
     )

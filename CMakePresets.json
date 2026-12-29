@@ -1,0 +1,80 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 23,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "TP_MUSA_USE_CCACHE": "ON",
+        "TP_MUSA_FAST_LINKER": "ON",
+        "TP_MUSA_REQUIRE_SDK": "ON"
+      }
+    },
+    {
+      "name": "musa-dev-mp31",
+      "displayName": "MTT S5000 (mp_31) Fast Dev Build (Ninja + ccache + fast linker)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "TP_MUSA_ARCH_LIST": "31",
+        "TP_MUSA_FAST_BUILD": "ON",
+        "TP_MUSA_UNITY_BUILD": "OFF"
+      }
+    },
+    {
+      "name": "musa-dev-mp31-clang",
+      "displayName": "MTT S5000 (mp_31) Fast Dev Build (Clang + Lazy PCH)",
+      "inherits": "musa-dev-mp31",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "TP_MUSA_USE_PCH": "ON"
+      }
+    },
+    {
+      "name": "musa-dev-mp22",
+      "displayName": "MTT S4000 (mp_22) Fast Dev Build",
+      "inherits": "musa-dev-mp31",
+      "cacheVariables": {
+        "TP_MUSA_ARCH_LIST": "22"
+      }
+    },
+    {
+      "name": "musa-release",
+      "displayName": "MUSA Multi-Arch Fatbin Release (mp_22;mp_31 + --offload-compress)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "TP_MUSA_ARCH_LIST": "22;31",
+        "TP_MUSA_FAST_BUILD": "OFF",
+        "TP_MUSA_UNITY_BUILD": "OFF",
+        "TP_MUSA_OFFLOAD_COMPRESS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "musa-dev-mp31",
+      "configurePreset": "musa-dev-mp31"
+    },
+    {
+      "name": "musa-dev-mp31-clang",
+      "configurePreset": "musa-dev-mp31-clang"
+    },
+    {
+      "name": "musa-dev-mp22",
+      "configurePreset": "musa-dev-mp22"
+    },
+    {
+      "name": "musa-release",
+      "configurePreset": "musa-release"
+    }
+  ]
+}

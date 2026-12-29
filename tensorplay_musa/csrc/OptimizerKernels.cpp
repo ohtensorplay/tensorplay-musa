@@ -12,40 +12,6 @@
 namespace tensorplay {
 namespace musa {
 
-extern "C" {
-int tp_musa_amp_unscale_check_host(void* const* h_grads, const int64_t* h_sizes, int count,
-                                   int dtype, float* found_inf, const float* inv_scale,
-                                   musaStream_t s);
-int tp_musa_amp_update_scale(float* scale, int32_t* growth_tracker, const float* found_inf,
-                             float growth_factor, float backoff_factor, int32_t growth_interval,
-                             musaStream_t s);
-int tp_musa_increment_steps_host(float* const* h_step_ptrs, int count, const float* found_inf,
-                                 musaStream_t s);
-int tp_musa_fused_adam_host(void* const* h_params, void* const* h_grads, void* const* h_exp_avgs,
-                            void* const* h_exp_avg_sqs, void* const* h_max_exp_avg_sqs,
-                            const float* const* h_step_ptrs, const int64_t* h_step_vals,
-                            const int64_t* h_sizes, int count, int dtype, float lr_scalar,
-                            const float* lr_ptr, float beta1, float beta2, float eps,
-                            float weight_decay, int adamw, int amsgrad, int maximize,
-                            const float* grad_scale, const float* found_inf, musaStream_t s);
-int tp_musa_fused_sgd_host(void* const* h_params, void* const* h_grads, void* const* h_mom_bufs,
-                           const int64_t* h_sizes, int count, int dtype, float lr, float momentum,
-                           float dampening, float weight_decay, int nesterov,
-                           int first_momentum_step, int has_momentum_buf, musaStream_t s);
-int tp_musa_foreach_scalar_host(void* const* h_tensors, const int64_t* h_sizes, int count,
-                                int dtype, int op, float val, musaStream_t s);
-int tp_musa_foreach_list_host(void* const* h_dsts, void* const* h_srcs, const int64_t* h_sizes,
-                              int count, int dtype, int op, float alpha, musaStream_t s);
-int tp_musa_fused_sgd_tensor(void* param, const void* grad, void* buf, int has_buf, int dtype,
-                             int64_t n, float lr, float momentum, float weight_decay,
-                             float dampening, float grad_scale, int nesterov, int maximize,
-                             int is_first_step, musaStream_t s);
-int tp_musa_foreach_unary_tensor(const void* src, void* dst, int dtype, int64_t n, int op,
-                                 musaStream_t s);
-int tp_musa_foreach_ternary_tensor(const void* self_ptr, const void* t1, const void* t2, void* dst,
-                                   int dtype, int64_t n, int op, float val, musaStream_t s);
-}
-
 namespace {
 
 bool all_contiguous_same_dtype(const std::vector<Tensor>& ts) {

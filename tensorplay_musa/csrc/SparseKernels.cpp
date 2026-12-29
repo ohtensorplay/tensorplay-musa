@@ -8,7 +8,6 @@
 
 #include <musparse.h>
 
-#include "CpuFallback.h"
 #include "Dispatcher.h"
 #include "MusaAllocator.h"
 #include "MusaKernels.h"
@@ -140,7 +139,7 @@ Tensor sparse_mm_kernel(const Tensor& self, const Tensor& dense) {
             }
         }
     }
-    return cpu_fallback::Kernel<"sparse_mm", sig::sparse_mm>::call(self, dense);
+    return audited_host_fallback<"sparse_mm", sig::sparse_mm>(self, dense);
 }
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSASparseKernels) {

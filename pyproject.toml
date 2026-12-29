@@ -1,72 +1,109 @@
 [build-system]
-requires = ["setuptools>=64"]
-build-backend = "setuptools.build_meta"
+requires = [
+    "scikit-build-core>=0.10",
+    "ninja",
+    "cmake>=3.20,<4.0",
+]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "tensorplay-musa"
 version = "0.2.0"
-description = "Moore Threads MUSA device backend for TensorPlay"
+description = "Next-gen Moore Threads MUSA device backend for TensorPlay (MTT S4000 mp_22 / S5000 mp_31+)"
 requires-python = ">=3.11"
 dependencies = ["tensorplay"]
 readme = "README.md"
 license = { file = "LICENSE" }
 classifiers = [
-  "Development Status :: 4 - Beta",
-  "Intended Audience :: Developers",
-  "License :: OSI Approved :: Apache Software License",
-  "Operating System :: POSIX :: Linux",
-  "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.10",
-  "Programming Language :: Python :: 3.11",
-  "Programming Language :: Python :: 3.12",
-  "Programming Language :: C++",
-  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: C++",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "ruff", "pre-commit"]
 
 [project.urls]
 Homepage = "https://github.com/ohtensorplay/tensorplay-musa"
 Repository = "https://github.com/ohtensorplay/tensorplay-musa"
 TensorPlay = "https://github.com/bluemoon-o2/TensorPlay"
+Documentation = "https://ohtensorplay.github.io/tensorplay-musa/"
 
-# `import tensorplay` loads the backend when the MUSA SDK is present.
+# `import tensorplay` auto-loads the MUSA backend when the MUSA SDK is present.
 [project.entry-points."tensorplay.backends"]
 musa = "tensorplay_musa:_autoload"
 
-# `tensorplay.distributed.init_process_group("mccl")` once the SDK is present.
+# `tensorplay.compile(model, backend="musa")` two-stage Stax Gen-3 + MUSAGraph compiler.
+[project.entry-points."tensorplay_compiler_backends"]
+musa = "tensorplay_musa.compiler.backend:backend"
+
+# `tensorplay.distributed.init_process_group("mccl")` async MCCL backend.
 [project.entry-points."tensorplay.distributed.backends"]
 mccl = "tensorplay_musa.distributed:register"
 
-[tool.setuptools]
-packages = ["tensorplay_musa", "tensorplay_musa.utils"]
+[tool.scikit-build]
+minimum-version = "0.10"
+build-dir = "build/skbuild"
 
-[tool.setuptools.package-data]
-# Device and host kernel sources ship with the wheel.  The native half builds
-# against the installed MUSA SDK the first time the backend loads.
-tensorplay_musa = [
-  "csrc/*.cpp",
-  "csrc/*.h",
-  "kernels/*.mu",
-  "kernels/*.h",
+[tool.scikit-build.env]
+CMAKE_BUILD_PARALLEL_LEVEL = { env = "MAX_JOBS" }
+
+[tool.scikit-build.editable]
+mode = "redirect"
+rebuild = false
+
+[tool.scikit-build.install]
+strip = true
+
+[tool.scikit-build.wheel]
+packages = ["tensorplay_musa"]
+exclude = [
+    "build/**",
+    "tests/**",
+    "**/*.o",
+    "**/*.d",
+    "**/*.gch",
+    "**/*.pch",
+]
+
+[tool.scikit-build.sdist]
+exclude = [
+    "**/.github/**",
+    "build/**",
+    "dist/**",
 ]
 
 [tool.ruff]
 line-length = 120
 target-version = "py311"
+extend-exclude = ["build", "dist", "refs"]
 
 [tool.ruff.lint]
-# Same gate as the core repository: correctness rules only.
 select = ["F", "E4", "E7", "E9"]
 ignore = [
-    "E402",                 # module level import not at top of file
-    "E701", "E702", "E731", # colon/semicolon compound statements, lambda assign
-    "E741",                 # ambiguous variable name
-    "F401", "F403", "F405", # unused/star imports
-    "F811", "F841",         # redefinition, unused variable
-    "F541",                 # f-string without placeholders
+    "E402",
+    "E701", "E702", "E731",
+    "E741",
+    "F401", "F403", "F405",
+    "F811", "F841",
+    "F541",
 ]
 
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+    "offline: pure-Python static, contract, musify, and compiler tests requiring no MUSA GPU",
+    "musa_hw: tests requiring real MUSA SDK and Moore Threads MTT GPU hardware",
+]
+filterwarnings = ["ignore::DeprecationWarning"]

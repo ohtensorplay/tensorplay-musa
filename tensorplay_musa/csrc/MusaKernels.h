@@ -1,14 +1,16 @@
 #pragma once
 
 // Host-side helpers shared by the kernel translation units: dtype mapping,
-// allocation on a MUSA device, strided copies and the launch descriptors for
-// the device kernels.
+// allocation on a MUSA device, strided copies, and the SINGLE SOURCE OF TRUTH
+// for all extern "C" device kernel launcher declarations (`.mu` <-> host C++).
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <vector>
 
 #include "MusaAllocator.h"
+#include "MusaFallbackAudit.h"
 #include "MusaRuntime.h"
 #include "Tensor.h"
 
@@ -65,10 +67,28 @@ struct Pool {
     int s[3] = {1, 1, 1};
     int pad[3] = {0, 0, 0};
     int d[3] = {1, 1, 1};
-    int mode = 0;       // 0 = maximum, 1 = average
+    int mode = 0;         // 0 = maximum, 1 = average
     int adaptive = 0;
     int include_pad = 1;
     int64_t divisor = 0;  // average only; 0 means derive it
+};
+
+// N-D flip/roll/pad descriptor, layout-compatible with kernels/nn_*.mu.
+struct NdInfo {
+    int nd = 0;
+    int64_t n = 0;
+    int64_t out_sizes[kMaxMusaDims] = {};
+    int64_t in_sizes[kMaxMusaDims] = {};
+    int64_t in_strides[kMaxMusaDims] = {};
+    int64_t pad_left[kMaxMusaDims] = {};
+    int64_t shifts[kMaxMusaDims] = {};
+    int flip_mask = 0;
+};
+
+// Compact shape descriptor for nonzero scatter, layout-compatible with kernels/selection.mu.
+struct Shape8 {
+    int nd = 0;
+    int64_t sizes[kMaxMusaDims] = {};
 };
 
 std::optional<int> dtype_code(DType dtype);
@@ -76,8 +96,7 @@ std::optional<int> dtype_code(DType dtype);
 // Whether the backend computes this dtype natively on device ``index``.
 bool native_dtype(DType dtype, int index);
 
-// The floating types arithmetic runs in; a half or bfloat16 operand computes
-// in float32 and is rounded back.
+// The floating types arithmetic runs in (F32, F16, F64, and BF16 when supported).
 bool native_float(DType dtype, int index);
 
 // Allocate an uninitialised contiguous tensor on device ``index``.
@@ -91,7 +110,7 @@ Tensor empty_on_format(const std::vector<int64_t>& sizes, DType dtype, int index
 Tensor contiguous_on_device(const Tensor& t);
 
 // Copy ``src`` into ``dst`` on one device (same dtype; either may be strided
-// or broadcast in the source).
+// or broadcast in the source; supports arbitrary rank via dim coalescing).
 void strided_copy(const Tensor& dst, const Tensor& src);
 
 // ``t`` converted to ``dtype`` on its device; ``t`` itself when it already has
@@ -127,11 +146,14 @@ Geo make_broadcast_geo(const Tensor& values, const Tensor& mask,
 void check_launch(int status, const char* name);
 
 extern "C" {
+// Copy / Fill / Cast (kernels/copy.mu)
 int tp_musa_fill(void* dst, int dtype, double f, int64_t i, int64_t n, musaStream_t s);
 int tp_musa_copy_strided(void* dst, const void* src, int dtype, Geo g, musaStream_t s);
 int tp_musa_copy_bytes(void* dst, const void* src, int elem_size, Geo g, musaStream_t s);
 int tp_musa_cast(void* dst, int dst_dtype, const void* src, int src_dtype, Geo g,
                  musaStream_t s);
+
+// Elementwise Unary & Binary (kernels/elementwise_unary.mu, kernels/elementwise_binary.mu)
 int tp_musa_unary(void* dst, const void* src, int dtype, int op, int64_t n, float p0, float p1,
                   musaStream_t s);
 int tp_musa_binary(void* dst, const void* a, const void* b, int dtype, int op, Geo g,
@@ -154,11 +176,6 @@ int tp_musa_swiglu_bwd(const void* grad, const void* gate, const void* up, void*
                        int dtype, int64_t n, musaStream_t s);
 int tp_musa_logit_bwd(const void* dy, const void* x, void* dx, int dtype, int64_t n, float eps,
                       musaStream_t s);
-int tp_musa_searchsorted(const void* seq, const void* vals, void* out, int dtype,
-                         int64_t num_rows, int64_t seq_len, int64_t val_len, int seq_broadcast_1d,
-                         int right, int out_int32, musaStream_t s);
-int tp_musa_bincount_int(const void* self, int64_t* out, int dtype, int64_t n, int64_t bins,
-                         musaStream_t s);
 int tp_musa_affine(void* dst, const void* src, int dtype, double alpha, double beta, int64_t n,
                    musaStream_t s);
 int tp_musa_compare(void* dst, const void* a, const void* b, int dtype, int op, Geo g,
@@ -179,10 +196,14 @@ int tp_musa_masked_select(void* dst, const void* src, const void* mask, int dtyp
                           const void* offsets, musaStream_t s);
 int tp_musa_masked_scatter(void* dst, const void* src, const void* mask, int dtype, Geo g,
                            const void* offsets, musaStream_t s);
+
+// Scatter / Index (kernels/scatter.mu)
 int tp_musa_scatter(void* dst, const void* src, const void* index, int dtype, int idx_dtype,
                     int add, Scatter sc, musaStream_t s);
 int tp_musa_index_dim(void* dst, const void* src, const void* index, int dtype, int idx_dtype,
                       int mode, Scatter sc, double f, int64_t iv, musaStream_t s);
+
+// Reductions & Norms (kernels/reduce.mu)
 int tp_musa_reduce_all(const void* src, void* dst, void* workspace, int dtype, int acc,
                        int64_t n, int op, musaStream_t s);
 int tp_musa_reduce_dim(const void* src, void* dst, int dtype, int acc, int64_t outer,
@@ -209,12 +230,20 @@ int tp_musa_softmax(const void* src, void* dst, int dtype, int64_t rows, int64_t
                     musaStream_t s);
 int tp_musa_softmax_dim(const void* src, void* dst, int dtype, int64_t outer, int64_t dim_sz,
                         int64_t inner, int log, musaStream_t s);
+
+// Complex (kernels/complex.mu)
+int tp_musa_make_complex(const void* re, const void* im, void* out, int is_double, int64_t n,
+                         musaStream_t s);
+int tp_musa_polar(const void* r, const void* a, void* out, int is_double, int64_t n,
+                  musaStream_t s);
 int tp_musa_complex_part(const void* in, void* out, int is_double, int64_t n, int part,
                          musaStream_t s);
 int tp_musa_complex_unary(const void* in, void* out, int is_double, int64_t n, int op,
                           double scale_val, musaStream_t s);
 int tp_musa_complex_binary(void* dst, const void* lhs, const void* rhs, int is_double, int op,
                            double alpha, Geo g, musaStream_t s);
+
+// Pooling (kernels/pool.mu)
 int tp_musa_pool_forward(const void* src, void* dst, int64_t* idx, int dtype, Pool p,
                          musaStream_t s);
 int tp_musa_pool_backward(const void* grad_out, const void* src, void* grad_in, int dtype,
@@ -222,6 +251,169 @@ int tp_musa_pool_backward(const void* grad_out, const void* src, void* grad_in, 
 int tp_musa_pool_backward_indices(const void* grad_out, const void* indices, void* grad_in,
                                   int dtype, int64_t total, int64_t out_spatial, int64_t in_plane,
                                   musaStream_t s);
+
+// LLM (kernels/llm.mu)
+int tp_musa_rms_norm_fwd(const void* x, const void* w, void* y, float* rstd, int dtype,
+                         int64_t rows, int64_t cols, float eps, musaStream_t s);
+int tp_musa_rms_norm_bwd(const void* dy, const void* x, const void* w, const float* rstd, void* dx,
+                         float* dw_f32, int dtype, int64_t rows, int64_t cols, int need_dx,
+                         int need_dw, musaStream_t s);
+int tp_musa_rope(const void* input, const void* cos_t, const void* sin_t, void* output,
+                 int dtype, int table_dtype, int64_t pairs, int64_t tokens, int64_t half_dim,
+                 int64_t table_rows, int64_t position_offset, musaStream_t s);
+int tp_musa_silu_mul(const void* gate, const void* up, void* out, int dtype, int64_t n,
+                     musaStream_t s);
+int tp_musa_silu_and_mul(const void* input, void* out, int dtype, int64_t rows, int64_t d,
+                         musaStream_t s);
+
+// NN Activations, Losses & Spatial (kernels/nn_act.mu, kernels/nn_ops.mu)
+int tp_musa_embedding_fwd(const void* weight, const void* indices, void* out, int dtype,
+                          int idx_dtype, int64_t num_indices, int64_t dim, int64_t num_weights,
+                          musaStream_t s);
+int tp_musa_embedding_bwd(const void* grad_out, const void* indices, void* grad_weight,
+                          void* freq_buf, int dtype, int idx_dtype, int64_t num_indices,
+                          int64_t dim, int64_t num_weights, int64_t padding_idx,
+                          int scale_by_freq, musaStream_t s);
+int tp_musa_nll_loss_fwd(const void* input, const void* target, const void* weight, void* out,
+                         void* total_weight, void* scratch, int dtype, int64_t N, int64_t C,
+                         int64_t spatial, int reduction, int64_t ignore_index, musaStream_t s);
+int tp_musa_nll_loss_bwd(const void* grad_out, const void* target, const void* weight,
+                         const void* total_weight, void* grad_in, int dtype, int64_t N, int64_t C,
+                         int64_t spatial, int reduction, int64_t ignore_index, musaStream_t s);
+int tp_musa_silu_bwd(const void* dy, const void* x, void* dx, int dtype, int64_t n,
+                     musaStream_t s);
+int tp_musa_gelu_bwd(const void* dy, const void* x, void* dx, int dtype, int64_t n,
+                     int tanh_approx, musaStream_t s);
+int tp_musa_softmax_bwd(const void* dy, const void* y, void* dx, int dtype, int64_t rows,
+                        int64_t cols, int is_log, musaStream_t s);
+int tp_musa_clamp(const void* src, void* dst, int dtype, int64_t n, int has_min, double min_f,
+                  int64_t min_i, int has_max, double max_f, int64_t max_i, musaStream_t s);
+int tp_musa_clamp_bwd(const void* dy, const void* x, void* dx, int dtype, int64_t n, int has_min,
+                      double min_f, int has_max, double max_f, musaStream_t s);
+int tp_musa_pow_scalar(const void* src, void* dst, int dtype, int64_t n, double exp_v,
+                       musaStream_t s);
+int tp_musa_pow_tensor(const void* a, const void* b, void* dst, int dtype, Geo g, musaStream_t s);
+int tp_musa_tri(const void* src, void* dst, int dtype, int64_t batches, int64_t rows, int64_t cols,
+                int64_t diagonal, int upper, musaStream_t s);
+int tp_musa_flip_roll(const void* src, void* dst, int dtype, NdInfo info, int is_roll,
+                      musaStream_t s);
+int tp_musa_constant_pad(const void* src, void* dst, int dtype, NdInfo info, double val_f,
+                         int64_t val_i, musaStream_t s);
+int tp_musa_cat_slice(const void* src, void* dst, int elem_size, int64_t outer, int64_t src_dim,
+                      int64_t dst_dim, int64_t dst_off, int64_t inner, musaStream_t s);
+int tp_musa_upsample_nearest2d(const void* src, void* dst, int dtype, int64_t nc, int64_t ih,
+                               int64_t iw, int64_t oh, int64_t ow, float scale_h, float scale_w,
+                               int backward, musaStream_t s);
+int tp_musa_upsample_bilinear2d(const void* src, void* dst, int dtype, int64_t nc, int64_t ih,
+                                int64_t iw, int64_t oh, int64_t ow, float rheight, float rwidth,
+                                int align_corners, int backward, musaStream_t s);
+int tp_musa_act_bwd(const void* dy, const void* xy, void* dx, int dtype, int64_t n, int op,
+                    float p0, float p1, float p2, musaStream_t s);
+int tp_musa_loss_elem(const void* a, const void* b, void* out, int dtype, int64_t n, int kind,
+                      float p0, musaStream_t s);
+int tp_musa_loss_bwd_elem(const void* dy, const void* a, const void* b, void* dx, int dtype,
+                          int64_t n, int kind, float scale, float p0, musaStream_t s);
+int tp_musa_grid_sampler_2d_fwd(const void* inp, const void* grid, void* out, int dtype,
+                                int64_t N, int64_t C, int64_t IH, int64_t IW, int64_t OH,
+                                int64_t OW, int interp_mode, int pad_mode, int align_corners,
+                                musaStream_t s);
+int tp_musa_grid_sampler_2d_bwd_f32(const float* go, const float* inp, const float* grid,
+                                    float* gi, float* gg, int64_t N, int64_t C, int64_t IH,
+                                    int64_t IW, int64_t OH, int64_t OW, int interp_mode,
+                                    int pad_mode, int align_corners, int want_gi, int want_gg,
+                                    musaStream_t s);
+
+// Optimizers & AMP (kernels/optimizer.mu)
+int tp_musa_amp_unscale_check_host(void* const* h_grads, const int64_t* h_sizes, int count,
+                                   int dtype, float* found_inf, const float* inv_scale,
+                                   musaStream_t s);
+int tp_musa_amp_update_scale(float* scale, int32_t* growth_tracker, const float* found_inf,
+                             float growth_factor, float backoff_factor, int32_t growth_interval,
+                             musaStream_t s);
+int tp_musa_increment_steps_host(float* const* h_step_ptrs, int count, const float* found_inf,
+                                 musaStream_t s);
+int tp_musa_fused_adam_host(void* const* h_params, void* const* h_grads, void* const* h_exp_avgs,
+                            void* const* h_exp_avg_sqs, void* const* h_max_exp_avg_sqs,
+                            const float* const* h_step_ptrs, const int64_t* h_step_vals,
+                            const int64_t* h_sizes, int count, int dtype, float lr_scalar,
+                            const float* lr_ptr, float beta1, float beta2, float eps,
+                            float weight_decay, int adamw, int amsgrad, int maximize,
+                            const float* grad_scale, const float* found_inf, musaStream_t s);
+int tp_musa_fused_sgd_host(void* const* h_params, void* const* h_grads, void* const* h_mom_bufs,
+                           const int64_t* h_sizes, int count, int dtype, float lr, float momentum,
+                           float dampening, float weight_decay, int nesterov,
+                           int first_momentum_step, int has_momentum_buf, musaStream_t s);
+int tp_musa_foreach_scalar_host(void* const* h_tensors, const int64_t* h_sizes, int count,
+                                int dtype, int op, float val, musaStream_t s);
+int tp_musa_foreach_list_host(void* const* h_dsts, void* const* h_srcs, const int64_t* h_sizes,
+                              int count, int dtype, int op, float alpha, musaStream_t s);
+int tp_musa_fused_sgd_tensor(void* param, const void* grad, void* buf, int has_buf, int dtype,
+                             int64_t n, float lr, float momentum, float weight_decay,
+                             float dampening, float grad_scale, int nesterov, int maximize,
+                             int is_first_step, musaStream_t s);
+int tp_musa_foreach_unary_tensor(const void* src, void* dst, int dtype, int64_t n, int op,
+                                 musaStream_t s);
+int tp_musa_foreach_ternary_tensor(const void* self_ptr, const void* t1, const void* t2, void* dst,
+                                   int dtype, int64_t n, int op, float val, musaStream_t s);
+
+// Quantization (kernels/quant.mu)
+int tp_musa_quant_fp8(const void* src, void* dst, const float* scale, int src_dtype, int is_e5m2,
+                      int64_t n, musaStream_t s);
+int tp_musa_dequant_fp8(const void* src, void* dst, const float* scale, int dst_dtype, int is_e5m2,
+                        int64_t n, musaStream_t s);
+int tp_musa_quant_per_tensor(const void* src, void* dst, int src_dtype, int dst_dtype,
+                             float inv_scale, int64_t zp, int64_t qmin, int64_t qmax, int64_t n,
+                             musaStream_t s);
+int tp_musa_quant_per_channel(const void* src, void* dst, const float* scales, const int64_t* zps,
+                              int src_dtype, int dst_dtype, int64_t outer, int64_t ch,
+                              int64_t inner, int64_t qmin, int64_t qmax, musaStream_t s);
+int tp_musa_int_mm(const int8_t* A, const int8_t* B, int32_t* C, int64_t M, int64_t N, int64_t K,
+                   musaStream_t s);
+int tp_musa_weight_int8pack_mm(const void* A, const int8_t* B, const void* scales, void* C,
+                               int dtype, int64_t M, int64_t N, int64_t K, musaStream_t s);
+
+// Random (kernels/random.mu)
+int tp_musa_uniform(void* dst, int dtype, double from, double to, int64_t n, uint64_t seed,
+                    uint64_t offset, musaStream_t s);
+int tp_musa_normal(void* dst, int dtype, double mean, double std, int64_t n, uint64_t seed,
+                   uint64_t offset, musaStream_t s);
+int tp_musa_randint(void* dst, int dtype, int64_t low, int64_t high, int64_t n, uint64_t seed,
+                    uint64_t offset, musaStream_t s);
+int tp_musa_bernoulli_p(void* dst, int dtype, double p, int64_t n, uint64_t seed,
+                        uint64_t offset, musaStream_t s);
+int tp_musa_bernoulli_tensor(void* dst, const void* probs, int dtype, int probs_dtype,
+                             int64_t n, uint64_t seed, uint64_t offset, musaStream_t s);
+int tp_musa_dropout_fwd(const void* src, void* dst, void* mask, int dtype, double p, int64_t n,
+                        uint64_t seed, uint64_t offset, musaStream_t s);
+int tp_musa_dropout_bwd(const void* grad, const void* mask, void* out, int dtype, double scale,
+                        int64_t n, musaStream_t s);
+int tp_musa_randperm(void* dst, int dtype, int64_t n, uint64_t seed, uint64_t offset,
+                     void* scratch, size_t* scratch_bytes, musaStream_t s);
+
+// Selection / Sorting (kernels/selection.mu)
+int tp_musa_arg_reduce(const void* src, int64_t* dst, int dtype, int64_t outer, int64_t dim_sz,
+                       int64_t inner, int is_min, musaStream_t s);
+int tp_musa_cum(const void* src, void* dst, int dtype, int64_t outer, int64_t dim_sz,
+                int64_t inner, int is_prod, musaStream_t s);
+int tp_musa_sort_small(const void* src, void* dst_val, int64_t* dst_idx, int dtype, int64_t rows,
+                       int64_t cols, int descending, musaStream_t s);
+int tp_musa_sort_row_cub(const void* src, void* dst_val, int64_t* dst_idx, int dtype, int64_t n,
+                         int descending, void* scratch, size_t* scratch_bytes, musaStream_t s);
+int tp_musa_nonzero_scan(const void* src, int dtype, int64_t n, int64_t* flags, int64_t* offsets,
+                         void* temp, size_t* temp_bytes, musaStream_t s);
+int tp_musa_nonzero_scatter(const int64_t* flags, const int64_t* offsets, int64_t* out, int64_t n,
+                            Shape8 shape, musaStream_t s);
+int tp_musa_unique_flags_scan(const void* sorted, int dtype, int64_t n, int64_t* flags,
+                              int64_t* scan, void* temp, size_t* temp_bytes, musaStream_t s);
+int tp_musa_unique_scatter(const void* sorted, const int64_t* orig_idx, const int64_t* flags,
+                           const int64_t* scan, void* uniques, int64_t* head_pos,
+                           int64_t* inverse, int64_t* counts, int dtype, int64_t n,
+                           int64_t num_unique, musaStream_t s);
+int tp_musa_searchsorted(const void* seq, const void* vals, void* out, int dtype,
+                         int64_t num_rows, int64_t seq_len, int64_t val_len, int seq_broadcast_1d,
+                         int right, int out_int32, musaStream_t s);
+int tp_musa_bincount_int(const void* self, int64_t* out, int dtype, int64_t n, int64_t bins,
+                         musaStream_t s);
 }
 
 } // namespace musa

@@ -110,7 +110,7 @@ def bench_fusion_compiler():
     def chain(a, b):
         return (a * b + 1.0).sigmoid() * tp.nn.functional.silu(a) - b.abs()
 
-    compiled = tp.compile(chain, backend="musa_stax")
+    compiled = tp.compile(chain, backend="musa")
     traffic = 3 * 4 * n  # 2 reads + 1 write
     report_bw("pointwise 7-op eager 4M f32", lambda: chain(x, y), traffic)
     report_bw("pointwise 7-op fused 4M f32", lambda: compiled(x, y), traffic)

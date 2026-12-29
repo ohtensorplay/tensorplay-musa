@@ -8,41 +8,12 @@
 
 #include "Dispatcher.h"
 #include "MusaKernels.h"
-#include "CpuFallback.h"
 #include "tensorplay/ops/KernelSignatures.h"
 
 namespace tensorplay {
 namespace musa {
 
 namespace sig = kernel_signatures;
-
-namespace {
-struct Shape8 {
-    int nd = 0;
-    int64_t sizes[8] = {};
-};
-} // namespace
-
-extern "C" {
-int tp_musa_arg_reduce(const void* src, int64_t* dst, int dtype, int64_t outer, int64_t dim_sz,
-                       int64_t inner, int is_min, musaStream_t s);
-int tp_musa_cum(const void* src, void* dst, int dtype, int64_t outer, int64_t dim_sz,
-                int64_t inner, int is_prod, musaStream_t s);
-int tp_musa_sort_small(const void* src, void* dst_val, int64_t* dst_idx, int dtype, int64_t rows,
-                       int64_t cols, int descending, musaStream_t s);
-int tp_musa_sort_row_cub(const void* src, void* dst_val, int64_t* dst_idx, int dtype, int64_t n,
-                         int descending, void* scratch, size_t* scratch_bytes, musaStream_t s);
-int tp_musa_nonzero_scan(const void* src, int dtype, int64_t n, int64_t* flags, int64_t* offsets,
-                         void* temp, size_t* temp_bytes, musaStream_t s);
-int tp_musa_nonzero_scatter(const int64_t* flags, const int64_t* offsets, int64_t* out, int64_t n,
-                            Shape8 shape, musaStream_t s);
-int tp_musa_unique_flags_scan(const void* sorted, int dtype, int64_t n, int64_t* flags,
-                              int64_t* scan, void* temp, size_t* temp_bytes, musaStream_t s);
-int tp_musa_unique_scatter(const void* sorted, const int64_t* orig_idx, const int64_t* flags,
-                           const int64_t* scan, void* uniques, int64_t* head_pos,
-                           int64_t* inverse, int64_t* counts, int dtype, int64_t n,
-                           int64_t num_unique, musaStream_t s);
-}
 
 namespace {
 
@@ -405,7 +376,7 @@ Tensor searchsorted_tensor_kernel(const Tensor& sorted_sequence, const Tensor& s
             }
         }
     }
-    return cpu_fallback::Kernel<"searchsorted.Tensor", sig::searchsorted__Tensor>::call(
+    return audited_host_fallback<"searchsorted.Tensor", sig::searchsorted__Tensor>(
         sorted_sequence, self, out_int32, right, side, sorter);
 }
 
@@ -417,7 +388,7 @@ Tensor searchsorted_scalar_kernel(const Tensor& sorted_sequence, const Scalar& s
         t.fill_(self);
         return searchsorted_tensor_kernel(sorted_sequence, t, out_int32, right, side, sorter);
     }
-    return cpu_fallback::Kernel<"searchsorted.Scalar", sig::searchsorted__Scalar>::call(
+    return audited_host_fallback<"searchsorted.Scalar", sig::searchsorted__Scalar>(
         sorted_sequence, self, out_int32, right, side, sorter);
 }
 
@@ -458,7 +429,7 @@ Tensor bincount_kernel(const Tensor& self, const std::optional<Tensor>& weights,
         }
         return out;
     }
-    return cpu_fallback::Kernel<"bincount", sig::bincount>::call(self, weights, minlength);
+    return audited_host_fallback<"bincount", sig::bincount>(self, weights, minlength);
 }
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSASelectionKernels) {

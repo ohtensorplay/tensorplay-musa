@@ -1,6 +1,6 @@
-// Host dispatch for NN kernels (embedding, NLL loss 1D/2D, activation &
-// softmax backwards, upsample 2D) and core tensor ops (cat, stack, clamp,
-// pow, tril, triu, flip, roll, constant_pad_nd).
+// Host dispatch for NN activation backwards, spatial ops (upsample,
+// pixel_shuffle, grid_sampler_2d), and tensor ops (clamp, pow, tril/triu,
+// flip, roll, constant_pad_nd, cat, stack) on MUSA.
 
 #include <algorithm>
 #include <cstdint>
@@ -9,90 +9,16 @@
 #include <tuple>
 #include <vector>
 
-#include "CpuFallback.h"
 #include "Dispatcher.h"
 #include "MusaKernels.h"
-#include "CpuFallback.h"
 #include "TypePromotion.h"
 #include "tensorplay/ops/KernelSignatures.h"
 
 namespace tensorplay {
 namespace musa {
-
 namespace {
 
-struct NdInfo {
-    int nd = 0;
-    int64_t n = 0;
-    int64_t out_sizes[8] = {};
-    int64_t in_sizes[8] = {};
-    int64_t in_strides[8] = {};
-    int64_t pad_left[8] = {};
-    int64_t shifts[8] = {};
-    int flip_mask = 0;
-};
-
-} // namespace
-
-extern "C" {
-int tp_musa_embedding_fwd(const void* weight, const void* indices, void* out, int dtype,
-                          int idx_dtype, int64_t num_indices, int64_t dim, int64_t num_weights,
-                          musaStream_t s);
-int tp_musa_embedding_bwd(const void* grad_out, const void* indices, void* grad_weight,
-                          void* freq_buf, int dtype, int idx_dtype, int64_t num_indices,
-                          int64_t dim, int64_t num_weights, int64_t padding_idx,
-                          int scale_by_freq, musaStream_t s);
-int tp_musa_nll_loss_fwd(const void* input, const void* target, const void* weight, void* out,
-                         void* total_weight, void* scratch, int dtype, int64_t N, int64_t C,
-                         int64_t spatial, int reduction, int64_t ignore_index, musaStream_t s);
-int tp_musa_nll_loss_bwd(const void* grad_out, const void* target, const void* weight,
-                         const void* total_weight, void* grad_in, int dtype, int64_t N, int64_t C,
-                         int64_t spatial, int reduction, int64_t ignore_index, musaStream_t s);
-int tp_musa_silu_bwd(const void* dy, const void* x, void* dx, int dtype, int64_t n,
-                     musaStream_t s);
-int tp_musa_gelu_bwd(const void* dy, const void* x, void* dx, int dtype, int64_t n,
-                     int tanh_approx, musaStream_t s);
-int tp_musa_softmax_bwd(const void* dy, const void* y, void* dx, int dtype, int64_t rows,
-                        int64_t cols, int is_log, musaStream_t s);
-int tp_musa_clamp(const void* src, void* dst, int dtype, int64_t n, int has_min, double min_f,
-                  int64_t min_i, int has_max, double max_f, int64_t max_i, musaStream_t s);
-int tp_musa_clamp_bwd(const void* dy, const void* x, void* dx, int dtype, int64_t n, int has_min,
-                      double min_f, int has_max, double max_f, musaStream_t s);
-int tp_musa_pow_scalar(const void* src, void* dst, int dtype, int64_t n, double exp_v,
-                       musaStream_t s);
-int tp_musa_pow_tensor(const void* a, const void* b, void* dst, int dtype, Geo g, musaStream_t s);
-int tp_musa_tri(const void* src, void* dst, int dtype, int64_t batches, int64_t rows, int64_t cols,
-                int64_t diagonal, int upper, musaStream_t s);
-int tp_musa_flip_roll(const void* src, void* dst, int dtype, NdInfo info, int is_roll,
-                      musaStream_t s);
-int tp_musa_constant_pad(const void* src, void* dst, int dtype, NdInfo info, double val_f,
-                         int64_t val_i, musaStream_t s);
-int tp_musa_cat_slice(const void* src, void* dst, int elem_size, int64_t outer, int64_t src_dim,
-                      int64_t dst_dim, int64_t dst_off, int64_t inner, musaStream_t s);
-int tp_musa_upsample_nearest2d(const void* src, void* dst, int dtype, int64_t nc, int64_t ih,
-                               int64_t iw, int64_t oh, int64_t ow, float scale_h, float scale_w,
-                               int backward, musaStream_t s);
-int tp_musa_upsample_bilinear2d(const void* src, void* dst, int dtype, int64_t nc, int64_t ih,
-                                int64_t iw, int64_t oh, int64_t ow, float rheight, float rwidth,
-                                int align_corners, int backward, musaStream_t s);
-int tp_musa_act_bwd(const void* dy, const void* xy, void* dx, int dtype, int64_t n, int op,
-                    float p0, float p1, float p2, musaStream_t s);
-int tp_musa_loss_elem(const void* a, const void* b, void* out, int dtype, int64_t n, int kind,
-                      float p0, musaStream_t s);
-int tp_musa_loss_bwd_elem(const void* dy, const void* a, const void* b, void* dx, int dtype,
-                          int64_t n, int kind, float scale, float p0, musaStream_t s);
-int tp_musa_grid_sampler_2d_fwd(const void* inp, const void* grid, void* out, int dtype,
-                                int64_t N, int64_t C, int64_t IH, int64_t IW, int64_t OH,
-                                int64_t OW, int interp_mode, int pad_mode, int align_corners,
-                                musaStream_t s);
-int tp_musa_grid_sampler_2d_bwd_f32(const float* go, const float* inp, const float* grid,
-                                    float* gi, float* gg, int64_t N, int64_t C, int64_t IH,
-                                    int64_t IW, int64_t OH, int64_t OW, int interp_mode,
-                                    int pad_mode, int align_corners, int want_gi, int want_gg,
-                                    musaStream_t s);
-}
-
-namespace {
+namespace sig = kernel_signatures;
 
 int64_t wrap_dim(int64_t d, int64_t ndim) {
     if (d < 0) d += ndim;
@@ -101,191 +27,6 @@ int64_t wrap_dim(int64_t d, int64_t ndim) {
 }
 
 // ---------------------------------------------------------------------------
-// Embedding
-// ---------------------------------------------------------------------------
-
-Tensor embedding_kernel(const Tensor& weight, const Tensor& indices, int64_t padding_idx,
-                        bool scale_grad_by_freq, bool sparse) {
-    (void)padding_idx;
-    (void)scale_grad_by_freq;
-    (void)sparse;
-    TP_CHECK(weight.dim() == 2, "embedding weight must be 2D");
-    const int index = index_of(weight.device());
-    Tensor w = contiguous_on_device(weight);
-    Tensor idx = contiguous_on_device(indices);
-    if (idx.dtype() != DType::Int64 && idx.dtype() != DType::Int32) {
-        idx = to_dtype(idx, DType::Int64);
-    }
-    std::vector<int64_t> out_shape = idx.sizes().vec();
-    out_shape.push_back(w.size(1));
-    Tensor out = empty_on(out_shape, w.dtype(), index);
-    if (out.numel() == 0) return out;
-    const auto wcode = dtype_code(w.dtype());
-    const auto icode = dtype_code(idx.dtype());
-    TP_CHECK(wcode.has_value() && icode.has_value(), "MUSA embedding: unsupported dtype");
-    DeviceGuard guard(index);
-    check_launch(tp_musa_embedding_fwd(w.data_ptr(), idx.data_ptr(), out.data_ptr(), *wcode,
-                                       *icode, idx.numel(), w.size(1), w.size(0), stream(index)),
-                 "embedding");
-    return out;
-}
-
-Tensor embedding_dense_backward_kernel(const Tensor& grad_output, const Tensor& indices,
-                                       int64_t num_weights, int64_t padding_idx,
-                                       bool scale_grad_by_freq) {
-    const int index = index_of(grad_output.device());
-    const int64_t dim = grad_output.size(grad_output.dim() - 1);
-    Tensor gw = empty_on({num_weights, dim}, grad_output.dtype(), index);
-    gw.zero_();
-    if (indices.numel() == 0 || dim == 0) return gw;
-    Tensor go = contiguous_on_device(grad_output);
-    Tensor idx = contiguous_on_device(indices);
-    if (idx.dtype() != DType::Int64 && idx.dtype() != DType::Int32) {
-        idx = to_dtype(idx, DType::Int64);
-    }
-    Tensor freq_t;
-    if (scale_grad_by_freq) {
-        freq_t = empty_on({num_weights}, DType::Int32, index);
-        freq_t.zero_();
-    }
-    const auto gcode = dtype_code(go.dtype());
-    const auto icode = dtype_code(idx.dtype());
-    TP_CHECK(gcode.has_value() && icode.has_value(), "MUSA embedding_bwd: unsupported dtype");
-    DeviceGuard guard(index);
-    check_launch(tp_musa_embedding_bwd(go.data_ptr(), idx.data_ptr(), gw.data_ptr(),
-                                       scale_grad_by_freq ? freq_t.data_ptr() : nullptr, *gcode,
-                                       *icode, idx.numel(), dim, num_weights, padding_idx,
-                                       scale_grad_by_freq ? 1 : 0, stream(index)),
-                 "embedding_dense_backward");
-    return gw;
-}
-
-// ---------------------------------------------------------------------------
-// NLL Loss (1D/2D & 2D spatial)
-// ---------------------------------------------------------------------------
-
-std::tuple<Tensor, Tensor> run_nll_loss(const Tensor& self, const Tensor& target,
-                                        const std::optional<Tensor>& weight, int64_t reduction,
-                                        int64_t ignore_index, bool spatial_2d) {
-    const int index = index_of(self.device());
-    Tensor inp = contiguous_on_device(self);
-    Tensor tgt = contiguous_on_device(target.dtype() == DType::Int64 ? target
-                                                                     : to_dtype(target, DType::Int64));
-    Tensor w;
-    if (weight.has_value() && weight->defined()) {
-        w = contiguous_on_device(weight->dtype() == inp.dtype() ? *weight
-                                                                : to_dtype(*weight, inp.dtype()));
-    }
-    int64_t N = 1, C = 1, spatial = 1;
-    std::vector<int64_t> none_shape;
-    if (spatial_2d) {
-        TP_CHECK(inp.dim() == 4, "nll_loss2d expects 4D input");
-        N = inp.size(0);
-        C = inp.size(1);
-        spatial = inp.size(2) * inp.size(3);
-        none_shape = {N, inp.size(2), inp.size(3)};
-    } else if (inp.dim() == 1) {
-        N = 1;
-        C = inp.size(0);
-        spatial = 1;
-        none_shape = {};
-    } else {
-        TP_CHECK(inp.dim() == 2, "nll_loss expects 1D or 2D input");
-        N = inp.size(0);
-        C = inp.size(1);
-        spatial = 1;
-        none_shape = {N};
-    }
-
-    Tensor out = (reduction == 0) ? empty_on(none_shape, inp.dtype(), index)
-                                  : empty_on({}, inp.dtype(), index);
-    Tensor tw = empty_on({}, inp.dtype(), index);
-    if (reduction == 0) tw.zero_();
-    DataPtr scratch =
-        (reduction == 0) ? DataPtr()
-                         : allocator()->allocate(2 * sizeof(float),
-                                                 Device(DeviceType::PrivateUse1, index));
-    const auto code = dtype_code(inp.dtype());
-    TP_CHECK(code.has_value(), "MUSA nll_loss: unsupported dtype");
-    DeviceGuard guard(index);
-    check_launch(tp_musa_nll_loss_fwd(inp.data_ptr(), tgt.data_ptr(),
-                                      w.defined() ? w.data_ptr() : nullptr, out.data_ptr(),
-                                      tw.data_ptr(), scratch.get(), *code, N, C, spatial,
-                                      static_cast<int>(reduction), ignore_index, stream(index)),
-                 "nll_loss");
-    return {out, tw};
-}
-
-Tensor run_nll_loss_bwd(const Tensor& grad_output, const Tensor& self, const Tensor& target,
-                        const std::optional<Tensor>& weight, int64_t reduction,
-                        int64_t ignore_index, const Tensor& total_weight, bool spatial_2d) {
-    const int index = index_of(self.device());
-    Tensor go = contiguous_on_device(
-        grad_output.dtype() == self.dtype() ? grad_output : to_dtype(grad_output, self.dtype()));
-    Tensor tgt = contiguous_on_device(target.dtype() == DType::Int64 ? target
-                                                                     : to_dtype(target, DType::Int64));
-    Tensor tw = contiguous_on_device(total_weight.dtype() == self.dtype()
-                                         ? total_weight
-                                         : to_dtype(total_weight, self.dtype()));
-    Tensor w;
-    if (weight.has_value() && weight->defined()) {
-        w = contiguous_on_device(weight->dtype() == self.dtype() ? *weight
-                                                                 : to_dtype(*weight, self.dtype()));
-    }
-    int64_t N = 1, C = 1, spatial = 1;
-    if (spatial_2d) {
-        N = self.size(0);
-        C = self.size(1);
-        spatial = self.size(2) * self.size(3);
-    } else if (self.dim() == 1) {
-        N = 1;
-        C = self.size(0);
-        spatial = 1;
-    } else {
-        N = self.size(0);
-        C = self.size(1);
-        spatial = 1;
-    }
-    Tensor grad_in = empty_on(self.sizes().vec(), self.dtype(), index);
-    grad_in.zero_();
-    const auto code = dtype_code(self.dtype());
-    TP_CHECK(code.has_value(), "MUSA nll_loss_backward: unsupported dtype");
-    DeviceGuard guard(index);
-    check_launch(tp_musa_nll_loss_bwd(go.data_ptr(), tgt.data_ptr(),
-                                      w.defined() ? w.data_ptr() : nullptr, tw.data_ptr(),
-                                      grad_in.data_ptr(), *code, N, C, spatial,
-                                      static_cast<int>(reduction), ignore_index, stream(index)),
-                 "nll_loss_backward");
-    return grad_in;
-}
-
-Tensor nll_loss_kernel(const Tensor& self, const Tensor& target,
-                       const std::optional<Tensor>& weight, int64_t reduction,
-                       int64_t ignore_index) {
-    return std::get<0>(run_nll_loss(self, target, weight, reduction, ignore_index, false));
-}
-
-Tensor nll_loss_backward_kernel(const Tensor& grad_output, const Tensor& self,
-                                const Tensor& target, const std::optional<Tensor>& weight,
-                                int64_t reduction, int64_t ignore_index,
-                                const Tensor& total_weight) {
-    return run_nll_loss_bwd(grad_output, self, target, weight, reduction, ignore_index,
-                            total_weight, false);
-}
-
-Tensor nll_loss2d_kernel(const Tensor& self, const Tensor& target,
-                         const std::optional<Tensor>& weight, int64_t reduction,
-                         int64_t ignore_index) {
-    return std::get<0>(run_nll_loss(self, target, weight, reduction, ignore_index, true));
-}
-
-Tensor nll_loss2d_backward_kernel(const Tensor& grad_output, const Tensor& self,
-                                  const Tensor& target, const std::optional<Tensor>& weight,
-                                  int64_t reduction, int64_t ignore_index,
-                                  const Tensor& total_weight) {
-    return run_nll_loss_bwd(grad_output, self, target, weight, reduction, ignore_index,
-                            total_weight, true);
-}
 
 // ---------------------------------------------------------------------------
 // Activation & Softmax Backwards
@@ -754,7 +495,7 @@ Tensor& clamp__kernel(Tensor& self, const std::optional<Scalar>& min,
             return self;
         }
     }
-    return cpu_fallback::Kernel<"clamp_", sig::clamp_>::call(self, min, max);
+    return audited_host_fallback<"clamp_", sig::clamp_>(self, min, max);
 }
 
 Tensor& clamp_min__kernel(Tensor& self, const Scalar& min) {
@@ -785,13 +526,13 @@ std::optional<Tensor> act_bwd_native(const Tensor& dy, const Tensor& xy, int op,
 
 Tensor sigmoid_backward_kernel(const Tensor& grad_output, const Tensor& output) {
     if (auto r = act_bwd_native(grad_output, output, 0)) return *r;
-    return cpu_fallback::Kernel<"sigmoid_backward", sig::sigmoid_backward>::call(grad_output,
+    return audited_host_fallback<"sigmoid_backward", sig::sigmoid_backward>(grad_output,
                                                                                  output);
 }
 
 Tensor tanh_backward_kernel(const Tensor& grad_output, const Tensor& output) {
     if (auto r = act_bwd_native(grad_output, output, 1)) return *r;
-    return cpu_fallback::Kernel<"tanh_backward", sig::tanh_backward>::call(grad_output, output);
+    return audited_host_fallback<"tanh_backward", sig::tanh_backward>(grad_output, output);
 }
 
 Tensor leaky_relu_backward_kernel(const Tensor& grad_output, const Tensor& self,
@@ -799,7 +540,7 @@ Tensor leaky_relu_backward_kernel(const Tensor& grad_output, const Tensor& self,
     (void)self_is_result;
     if (auto r = act_bwd_native(grad_output, self, 2, static_cast<float>(negative_slope.toDouble())))
         return *r;
-    return cpu_fallback::Kernel<"leaky_relu_backward", sig::leaky_relu_backward>::call(
+    return audited_host_fallback<"leaky_relu_backward", sig::leaky_relu_backward>(
         grad_output, self, negative_slope, self_is_result);
 }
 
@@ -810,7 +551,7 @@ Tensor elu_backward_kernel(const Tensor& grad_output, const Scalar& alpha, const
             grad_output, self_or_result, is_result ? 9 : 3, static_cast<float>(alpha.toDouble()),
             static_cast<float>(scale.toDouble()), static_cast<float>(input_scale.toDouble())))
         return *r;
-    return cpu_fallback::Kernel<"elu_backward", sig::elu_backward>::call(
+    return audited_host_fallback<"elu_backward", sig::elu_backward>(
         grad_output, alpha, scale, input_scale, is_result, self_or_result);
 }
 
@@ -819,25 +560,25 @@ Tensor hardtanh_backward_kernel(const Tensor& grad_output, const Tensor& self,
     if (auto r = act_bwd_native(grad_output, self, 4, static_cast<float>(min_val.toDouble()),
                                 static_cast<float>(max_val.toDouble())))
         return *r;
-    return cpu_fallback::Kernel<"hardtanh_backward", sig::hardtanh_backward>::call(
+    return audited_host_fallback<"hardtanh_backward", sig::hardtanh_backward>(
         grad_output, self, min_val, max_val);
 }
 
 Tensor hardsigmoid_backward_kernel(const Tensor& grad_output, const Tensor& self) {
     if (auto r = act_bwd_native(grad_output, self, 5)) return *r;
-    return cpu_fallback::Kernel<"hardsigmoid_backward", sig::hardsigmoid_backward>::call(
+    return audited_host_fallback<"hardsigmoid_backward", sig::hardsigmoid_backward>(
         grad_output, self);
 }
 
 Tensor hardswish_backward_kernel(const Tensor& grad_output, const Tensor& self) {
     if (auto r = act_bwd_native(grad_output, self, 6)) return *r;
-    return cpu_fallback::Kernel<"hardswish_backward", sig::hardswish_backward>::call(grad_output,
+    return audited_host_fallback<"hardswish_backward", sig::hardswish_backward>(grad_output,
                                                                                      self);
 }
 
 Tensor mish_backward_kernel(const Tensor& grad_output, const Tensor& self) {
     if (auto r = act_bwd_native(grad_output, self, 7)) return *r;
-    return cpu_fallback::Kernel<"mish_backward", sig::mish_backward>::call(grad_output, self);
+    return audited_host_fallback<"mish_backward", sig::mish_backward>(grad_output, self);
 }
 
 Tensor softplus_backward_kernel(const Tensor& grad_output, const Tensor& self, const Scalar& beta,
@@ -845,204 +586,10 @@ Tensor softplus_backward_kernel(const Tensor& grad_output, const Tensor& self, c
     if (auto r = act_bwd_native(grad_output, self, 8, static_cast<float>(beta.toDouble()),
                                 static_cast<float>(threshold.toDouble())))
         return *r;
-    return cpu_fallback::Kernel<"softplus_backward", sig::softplus_backward>::call(
+    return audited_host_fallback<"softplus_backward", sig::softplus_backward>(
         grad_output, self, beta, threshold);
 }
 
-Tensor apply_loss_reduction(const Tensor& elem, int64_t reduction) {
-    if (reduction == 0) return elem;
-    if (reduction == 1) return elem.mean();
-    return elem.sum();
-}
-
-std::optional<Tensor> loss_elem_native(const Tensor& self, const Tensor& target, int kind,
-                                       float p0, int64_t reduction) {
-    if (!self.device().is_privateuse1() || !target.device().is_privateuse1()) return std::nullopt;
-    const auto code = dtype_code(self.dtype());
-    if (!code || !isFloatingType(self.dtype())) return std::nullopt;
-    const int index = index_of(self.device());
-    const Tensor a = contiguous_on_device(self);
-    const Tensor b = to_dtype(contiguous_on_device(target), self.dtype());
-    if (a.sizes().vec() != b.sizes().vec()) return std::nullopt;
-    Tensor elem = empty_on(a.sizes().vec(), a.dtype(), index);
-    if (elem.numel() > 0) {
-        DeviceGuard guard(index);
-        check_launch(tp_musa_loss_elem(a.data_ptr(), b.data_ptr(), elem.data_ptr(), *code,
-                                       elem.numel(), kind, p0, stream(index)),
-                     "loss_elem");
-    }
-    return apply_loss_reduction(elem, reduction);
-}
-
-std::optional<Tensor> loss_bwd_elem_native(const Tensor& grad_output, const Tensor& self,
-                                           const Tensor& target, int kind, float p0,
-                                           int64_t reduction) {
-    if (!grad_output.device().is_privateuse1() || !self.device().is_privateuse1() ||
-        !target.device().is_privateuse1())
-        return std::nullopt;
-    const auto code = dtype_code(self.dtype());
-    if (!code || !isFloatingType(self.dtype())) return std::nullopt;
-    const int index = index_of(self.device());
-    const Tensor a = contiguous_on_device(self);
-    const Tensor b = to_dtype(contiguous_on_device(target), self.dtype());
-    if (a.sizes().vec() != b.sizes().vec()) return std::nullopt;
-    Tensor dy = to_dtype(contiguous_on_device(grad_output), self.dtype());
-    if (dy.numel() == 1 && a.numel() > 1) dy = dy.expand(a.sizes().vec()).contiguous();
-    Tensor dx = empty_on(a.sizes().vec(), a.dtype(), index);
-    const float scale = (reduction == 1 && a.numel() > 0) ? (1.0f / static_cast<float>(a.numel()))
-                                                          : 1.0f;
-    if (dx.numel() > 0) {
-        DeviceGuard guard(index);
-        check_launch(tp_musa_loss_bwd_elem(dy.data_ptr(), a.data_ptr(), b.data_ptr(), dx.data_ptr(),
-                                           *code, dx.numel(), kind, scale, p0, stream(index)),
-                     "loss_bwd_elem");
-    }
-    return dx;
-}
-
-Tensor mse_loss_kernel(const Tensor& self, const Tensor& target, int64_t reduction) {
-    if (auto r = loss_elem_native(self, target, 0, 0.0f, reduction)) return *r;
-    return cpu_fallback::Kernel<"mse_loss", sig::mse_loss>::call(self, target, reduction);
-}
-
-Tensor mse_loss_backward_kernel(const Tensor& grad_output, const Tensor& self, const Tensor& target,
-                                int64_t reduction) {
-    if (auto r = loss_bwd_elem_native(grad_output, self, target, 0, 0.0f, reduction)) return *r;
-    return cpu_fallback::Kernel<"mse_loss_backward", sig::mse_loss_backward>::call(
-        grad_output, self, target, reduction);
-}
-
-Tensor l1_loss_kernel(const Tensor& self, const Tensor& target, int64_t reduction) {
-    if (auto r = loss_elem_native(self, target, 1, 0.0f, reduction)) return *r;
-    return cpu_fallback::Kernel<"l1_loss", sig::l1_loss>::call(self, target, reduction);
-}
-
-Tensor l1_loss_backward_kernel(const Tensor& grad_output, const Tensor& self, const Tensor& target,
-                               int64_t reduction) {
-    if (auto r = loss_bwd_elem_native(grad_output, self, target, 1, 0.0f, reduction)) return *r;
-    return cpu_fallback::Kernel<"l1_loss_backward", sig::tp_l1_loss_backward>::call(
-        grad_output, self, target, reduction);
-}
-
-Tensor smooth_l1_loss_kernel(const Tensor& self, const Tensor& target, int64_t reduction,
-                             double beta) {
-    if (auto r = loss_elem_native(self, target, 2, static_cast<float>(beta), reduction)) return *r;
-    return cpu_fallback::Kernel<"smooth_l1_loss", sig::smooth_l1_loss>::call(self, target, reduction,
-                                                                             beta);
-}
-
-Tensor smooth_l1_loss_backward_kernel(const Tensor& grad_output, const Tensor& self,
-                                      const Tensor& target, int64_t reduction, double beta) {
-    if (auto r = loss_bwd_elem_native(grad_output, self, target, 2, static_cast<float>(beta),
-                                      reduction))
-        return *r;
-    return cpu_fallback::Kernel<"smooth_l1_loss_backward", sig::smooth_l1_loss_backward>::call(
-        grad_output, self, target, reduction, beta);
-}
-
-Tensor huber_loss_kernel(const Tensor& self, const Tensor& target, int64_t reduction,
-                         double delta) {
-    if (auto r = loss_elem_native(self, target, 3, static_cast<float>(delta), reduction)) return *r;
-    return cpu_fallback::Kernel<"huber_loss", sig::huber_loss>::call(self, target, reduction,
-                                                                     delta);
-}
-
-Tensor huber_loss_backward_kernel(const Tensor& grad_output, const Tensor& self,
-                                  const Tensor& target, int64_t reduction, double delta) {
-    if (auto r = loss_bwd_elem_native(grad_output, self, target, 3, static_cast<float>(delta),
-                                      reduction))
-        return *r;
-    return cpu_fallback::Kernel<"huber_loss_backward", sig::huber_loss_backward>::call(
-        grad_output, self, target, reduction, delta);
-}
-
-Tensor binary_cross_entropy_kernel(const Tensor& self, const Tensor& target,
-                                   const std::optional<Tensor>& weight, int64_t reduction) {
-    if (!weight || !weight->defined()) {
-        if (auto r = loss_elem_native(self, target, 4, 0.0f, reduction)) return *r;
-    } else if (self.device().is_privateuse1() && target.device().is_privateuse1() &&
-               weight->device().is_privateuse1()) {
-        if (auto r = loss_elem_native(self, target, 4, 0.0f, 0)) {
-            return apply_loss_reduction(r->mul(*weight), reduction);
-        }
-    }
-    return cpu_fallback::Kernel<"binary_cross_entropy", sig::binary_cross_entropy>::call(
-        self, target, weight, reduction);
-}
-
-Tensor binary_cross_entropy_backward_kernel(const Tensor& grad_output, const Tensor& self,
-                                            const Tensor& target,
-                                            const std::optional<Tensor>& weight,
-                                            int64_t reduction) {
-    if (!weight || !weight->defined()) {
-        if (auto r = loss_bwd_elem_native(grad_output, self, target, 4, 0.0f, reduction)) return *r;
-    } else if (self.device().is_privateuse1() && target.device().is_privateuse1() &&
-               weight->device().is_privateuse1()) {
-        if (auto r = loss_bwd_elem_native(grad_output, self, target, 4, 0.0f, reduction)) {
-            return r->mul(*weight);
-        }
-    }
-    return cpu_fallback::Kernel<"binary_cross_entropy_backward",
-                                sig::binary_cross_entropy_backward>::call(grad_output, self,
-                                                                          target, weight,
-                                                                          reduction);
-}
-
-Tensor binary_cross_entropy_with_logits_kernel(const Tensor& self, const Tensor& target,
-                                               const std::optional<Tensor>& weight,
-                                               const std::optional<Tensor>& pos_weight,
-                                               int64_t reduction) {
-    if ((!weight || !weight->defined()) && (!pos_weight || !pos_weight->defined())) {
-        if (auto r = loss_elem_native(self, target, 5, 0.0f, reduction)) return *r;
-    }
-    return cpu_fallback::Kernel<"binary_cross_entropy_with_logits",
-                                sig::binary_cross_entropy_with_logits>::call(self, target, weight,
-                                                                             pos_weight, reduction);
-}
-
-Tensor binary_cross_entropy_with_logits_backward_kernel(const Tensor& grad_output,
-                                                        const Tensor& self, const Tensor& target,
-                                                        const std::optional<Tensor>& weight,
-                                                        const std::optional<Tensor>& pos_weight,
-                                                        int64_t reduction) {
-    if ((!weight || !weight->defined()) && (!pos_weight || !pos_weight->defined())) {
-        if (auto r = loss_bwd_elem_native(grad_output, self, target, 5, 0.0f, reduction)) return *r;
-    }
-    return cpu_fallback::Kernel<"binary_cross_entropy_with_logits_backward",
-                                sig::binary_cross_entropy_with_logits_backward>::call(
-        grad_output, self, target, weight, pos_weight, reduction);
-}
-
-Tensor kl_div_kernel(const Tensor& self, const Tensor& target, int64_t reduction, bool log_target) {
-    if (auto r = loss_elem_native(self, target, 6, log_target ? 1.0f : 0.0f, reduction)) return *r;
-    return cpu_fallback::Kernel<"kl_div", sig::kl_div>::call(self, target, reduction, log_target);
-}
-
-Tensor tp_kl_div_backward_kernel(const Tensor& grad_output, const Tensor& input,
-                                 const Tensor& target, int64_t reduction, bool log_target) {
-    if (grad_output.device().is_privateuse1() && input.device().is_privateuse1() &&
-        target.device().is_privateuse1() && isFloatingType(input.dtype())) {
-        Tensor t = to_dtype(target, input.dtype());
-        Tensor g = to_dtype(grad_output, input.dtype());
-        Tensor coeff = log_target ? t.exp().neg() : t.neg();
-        if (reduction == 1 && input.numel() > 0) {
-            g = g.div(Scalar(static_cast<double>(input.numel())));
-        }
-        return coeff.mul(g);
-    }
-    return cpu_fallback::Kernel<"tp_kl_div_backward", sig::tp_kl_div_backward>::call(
-        grad_output, input, target, reduction, log_target);
-}
-
-Tensor embedding_backward_kernel(const Tensor& grad, const Tensor& indices, int64_t num_weights,
-                                 int64_t padding_idx, bool scale_grad_by_freq, bool sparse) {
-    if (!sparse && grad.device().is_privateuse1() && indices.device().is_privateuse1()) {
-        return embedding_dense_backward_kernel(grad, indices, num_weights, padding_idx,
-                                               scale_grad_by_freq);
-    }
-    return cpu_fallback::Kernel<"embedding_backward", sig::embedding_backward>::call(
-        grad, indices, num_weights, padding_idx, scale_grad_by_freq, sparse);
-}
 
 Tensor pixel_shuffle_kernel(const Tensor& self, int64_t upscale_factor) {
     if (self.device().is_privateuse1() && self.dim() >= 3 && upscale_factor > 0) {
@@ -1077,7 +624,7 @@ Tensor pixel_shuffle_kernel(const Tensor& self, int64_t upscale_factor) {
             return x.reshape(out_shape);
         }
     }
-    return cpu_fallback::Kernel<"pixel_shuffle", sig::pixel_shuffle>::call(self, upscale_factor);
+    return audited_host_fallback<"pixel_shuffle", sig::pixel_shuffle>(self, upscale_factor);
 }
 
 Tensor grid_sampler_2d_kernel(const Tensor& input, const Tensor& grid, int64_t interpolation_mode,
@@ -1104,7 +651,7 @@ Tensor grid_sampler_2d_kernel(const Tensor& input, const Tensor& grid, int64_t i
             return out;
         }
     }
-    return cpu_fallback::Kernel<"grid_sampler_2d", sig::grid_sampler_2d>::call(
+    return audited_host_fallback<"grid_sampler_2d", sig::grid_sampler_2d>(
         input, grid, interpolation_mode, padding_mode, align_corners);
 }
 
@@ -1141,19 +688,13 @@ std::tuple<Tensor, Tensor> grid_sampler_2d_backward_kernel(
         return std::make_tuple(want_gi ? to_dtype(gi, input.dtype()) : Tensor(),
                                want_gg ? to_dtype(gg, grid.dtype()) : Tensor());
     }
-    return cpu_fallback::Kernel<"grid_sampler_2d_backward", sig::grid_sampler_2d_backward>::call(
+    return audited_host_fallback<"grid_sampler_2d_backward", sig::grid_sampler_2d_backward>(
         grad_output, input, grid, interpolation_mode, padding_mode, align_corners, output_mask);
 }
 
-TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSANnKernels) {
-    m.impl("embedding", static_cast<sig::embedding*>(&embedding_kernel));
-    m.impl("embedding_dense_backward",
-           static_cast<sig::embedding_dense_backward*>(&embedding_dense_backward_kernel));
-    m.impl("nll_loss", static_cast<sig::nll_loss*>(&nll_loss_kernel));
-    m.impl("nll_loss_backward", static_cast<sig::nll_loss_backward*>(&nll_loss_backward_kernel));
-    m.impl("nll_loss2d", static_cast<sig::nll_loss2d*>(&nll_loss2d_kernel));
-    m.impl("nll_loss2d_backward",
-           static_cast<sig::nll_loss2d_backward*>(&nll_loss2d_backward_kernel));
+
+
+TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSANnActivationKernels) {
     m.impl("silu_backward", static_cast<sig::silu_backward*>(&silu_backward_kernel));
     m.impl("gelu_backward", static_cast<sig::gelu_backward*>(&gelu_backward_kernel));
     m.impl("_softmax_backward_data",
@@ -1194,30 +735,6 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, MUSANnKernels) {
     m.impl("hardswish_backward", static_cast<sig::hardswish_backward*>(&hardswish_backward_kernel));
     m.impl("mish_backward", static_cast<sig::mish_backward*>(&mish_backward_kernel));
     m.impl("softplus_backward", static_cast<sig::softplus_backward*>(&softplus_backward_kernel));
-    m.impl("mse_loss", static_cast<sig::mse_loss*>(&mse_loss_kernel));
-    m.impl("mse_loss_backward", static_cast<sig::mse_loss_backward*>(&mse_loss_backward_kernel));
-    m.impl("l1_loss", static_cast<sig::l1_loss*>(&l1_loss_kernel));
-    m.impl("l1_loss_backward", static_cast<sig::tp_l1_loss_backward*>(&l1_loss_backward_kernel));
-    m.impl("smooth_l1_loss", static_cast<sig::smooth_l1_loss*>(&smooth_l1_loss_kernel));
-    m.impl("smooth_l1_loss_backward",
-           static_cast<sig::smooth_l1_loss_backward*>(&smooth_l1_loss_backward_kernel));
-    m.impl("huber_loss", static_cast<sig::huber_loss*>(&huber_loss_kernel));
-    m.impl("huber_loss_backward",
-           static_cast<sig::huber_loss_backward*>(&huber_loss_backward_kernel));
-    m.impl("binary_cross_entropy",
-           static_cast<sig::binary_cross_entropy*>(&binary_cross_entropy_kernel));
-    m.impl("binary_cross_entropy_backward",
-           static_cast<sig::binary_cross_entropy_backward*>(&binary_cross_entropy_backward_kernel));
-    m.impl("binary_cross_entropy_with_logits",
-           static_cast<sig::binary_cross_entropy_with_logits*>(
-               &binary_cross_entropy_with_logits_kernel));
-    m.impl("binary_cross_entropy_with_logits_backward",
-           static_cast<sig::binary_cross_entropy_with_logits_backward*>(
-               &binary_cross_entropy_with_logits_backward_kernel));
-    m.impl("kl_div", static_cast<sig::kl_div*>(&kl_div_kernel));
-    m.impl("tp_kl_div", static_cast<sig::tp_kl_div*>(&kl_div_kernel));
-    m.impl("tp_kl_div_backward", static_cast<sig::tp_kl_div_backward*>(&tp_kl_div_backward_kernel));
-    m.impl("embedding_backward", static_cast<sig::embedding_backward*>(&embedding_backward_kernel));
     m.impl("pixel_shuffle", static_cast<sig::pixel_shuffle*>(&pixel_shuffle_kernel));
     m.impl("grid_sampler_2d", static_cast<sig::grid_sampler_2d*>(&grid_sampler_2d_kernel));
     m.impl("grid_sampler_2d_backward",

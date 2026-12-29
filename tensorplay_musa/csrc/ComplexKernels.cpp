@@ -4,26 +4,12 @@
 #include <cstdint>
 #include <vector>
 
-#include "CpuFallback.h"
 #include "Dispatcher.h"
 #include "MusaKernels.h"
 #include "tensorplay/ops/KernelSignatures.h"
 
 namespace tensorplay {
 namespace musa {
-
-extern "C" {
-int tp_musa_make_complex(const void* re, const void* im, void* out, int is_double, int64_t n,
-                         musaStream_t s);
-int tp_musa_polar(const void* r, const void* a, void* out, int is_double, int64_t n,
-                  musaStream_t s);
-int tp_musa_complex_part(const void* in, void* out, int is_double, int64_t n, int part,
-                         musaStream_t s);
-int tp_musa_complex_unary(const void* in, void* out, int is_double, int64_t n, int op,
-                          double scale_val, musaStream_t s);
-int tp_musa_complex_binary(void* dst, const void* lhs, const void* rhs, int is_double, int op,
-                           double alpha, Geo g, musaStream_t s);
-}
 
 namespace {
 
@@ -35,7 +21,7 @@ Tensor complex_kernel(const Tensor& real, const Tensor& imag) {
     if (!real.device().is_privateuse1() || !imag.device().is_privateuse1() ||
         (real.dtype() != DType::Float32 && real.dtype() != DType::Float64) ||
         real.dtype() != imag.dtype()) {
-        return cpu_fallback::Kernel<"complex", kernel_signatures::complex>::call(real, imag);
+        return audited_host_fallback<"complex", kernel_signatures::complex>(real, imag);
     }
     const int index = index_of(real.device());
     const auto shape = broadcast_shape(real.sizes().vec(), imag.sizes().vec());
@@ -56,7 +42,7 @@ Tensor polar_kernel(const Tensor& abs, const Tensor& angle) {
     if (!abs.device().is_privateuse1() || !angle.device().is_privateuse1() ||
         (abs.dtype() != DType::Float32 && abs.dtype() != DType::Float64) ||
         abs.dtype() != angle.dtype()) {
-        return cpu_fallback::Kernel<"polar", kernel_signatures::polar>::call(abs, angle);
+        return audited_host_fallback<"polar", kernel_signatures::polar>(abs, angle);
     }
     const int index = index_of(abs.device());
     const auto shape = broadcast_shape(abs.sizes().vec(), angle.sizes().vec());
@@ -92,21 +78,21 @@ Tensor real_kernel(const Tensor& self) {
         return self.requires_grad() ? self.as_strided(self.sizes().vec(), self.strides()) : self;
     }
     if (!is_c64_or_c128(self.dtype())) {
-        return cpu_fallback::Kernel<"real", kernel_signatures::real>::call(self);
+        return audited_host_fallback<"real", kernel_signatures::real>(self);
     }
     return extract_part(self, 0, "real");
 }
 
 Tensor imag_kernel(const Tensor& self) {
     if (!is_c64_or_c128(self.dtype())) {
-        return cpu_fallback::Kernel<"imag", kernel_signatures::imag>::call(self);
+        return audited_host_fallback<"imag", kernel_signatures::imag>(self);
     }
     return extract_part(self, 1, "imag");
 }
 
 Tensor angle_kernel(const Tensor& self) {
     if (!is_c64_or_c128(self.dtype())) {
-        return cpu_fallback::Kernel<"angle", kernel_signatures::angle>::call(self);
+        return audited_host_fallback<"angle", kernel_signatures::angle>(self);
     }
     return extract_part(self, 3, "angle");
 }
@@ -114,7 +100,7 @@ Tensor angle_kernel(const Tensor& self) {
 Tensor conj_physical_kernel(const Tensor& self) {
     if (!isComplexType(self.dtype())) return self.clone();
     if (!is_c64_or_c128(self.dtype())) {
-        return cpu_fallback::Kernel<"conj_physical", kernel_signatures::conj_physical>::call(self);
+        return audited_host_fallback<"conj_physical", kernel_signatures::conj_physical>(self);
     }
     const int index = index_of(self.device());
     const bool is_double = (self.dtype() == DType::ComplexDouble);
@@ -132,7 +118,7 @@ Tensor conj_physical_kernel(const Tensor& self) {
 Tensor& conj_physical_inplace_kernel(Tensor& self) {
     if (!isComplexType(self.dtype())) return self;
     if (!is_c64_or_c128(self.dtype())) {
-        return cpu_fallback::Kernel<"conj_physical_", kernel_signatures::conj_physical_>::call(self);
+        return audited_host_fallback<"conj_physical_", kernel_signatures::conj_physical_>(self);
     }
     const int index = index_of(self.device());
     const bool is_double = (self.dtype() == DType::ComplexDouble);
@@ -151,7 +137,7 @@ Tensor conj_kernel(const Tensor& self) { return conj_physical_kernel(self); }
 
 Tensor view_as_real_kernel(const Tensor& self) {
     if (!is_c64_or_c128(self.dtype())) {
-        return cpu_fallback::Kernel<"view_as_real", kernel_signatures::view_as_real>::call(self);
+        return audited_host_fallback<"view_as_real", kernel_signatures::view_as_real>(self);
     }
     const DType rt = (self.dtype() == DType::ComplexDouble) ? DType::Float64 : DType::Float32;
     const auto& impl = self.unsafeGetTensorImpl();
@@ -166,7 +152,7 @@ Tensor view_as_real_kernel(const Tensor& self) {
 Tensor view_as_complex_kernel(const Tensor& self) {
     if ((self.dtype() != DType::Float32 && self.dtype() != DType::Float64) || self.dim() < 1 ||
         self.size(-1) != 2 || self.strides().back() != 1) {
-        return cpu_fallback::Kernel<"view_as_complex", kernel_signatures::view_as_complex>::call(
+        return audited_host_fallback<"view_as_complex", kernel_signatures::view_as_complex>(
             self);
     }
     const DType ct = (self.dtype() == DType::Float64) ? DType::ComplexDouble : DType::ComplexFloat;
@@ -175,13 +161,13 @@ Tensor view_as_complex_kernel(const Tensor& self) {
     std::vector<int64_t> strides(self.strides().begin(), self.strides().end() - 1);
     for (int64_t& st : strides) {
         if ((st % 2) != 0) {
-            return cpu_fallback::Kernel<"view_as_complex",
-                                        kernel_signatures::view_as_complex>::call(self);
+            return audited_host_fallback<"view_as_complex",
+                                        kernel_signatures::view_as_complex>(self);
         }
         st /= 2;
     }
     if ((impl->storage_offset() % 2) != 0) {
-        return cpu_fallback::Kernel<"view_as_complex", kernel_signatures::view_as_complex>::call(
+        return audited_host_fallback<"view_as_complex", kernel_signatures::view_as_complex>(
             self);
     }
     return Tensor(impl->storage(), sizes, strides, ct, impl->storage_offset() / 2);

@@ -4,17 +4,25 @@ from __future__ import annotations
 
 import tensorplay as tp
 
-__all__ = ["autocast", "GradScaler", "is_bf16_supported"]
+__all__ = ["GradScaler", "autocast", "is_bf16_supported", "is_fp8_supported"]
 
 
-def is_bf16_supported() -> bool:
-    """MTT S4000 (mp_22 / capability >= 2.2) natively supports bfloat16."""
+def is_bf16_supported(device=None) -> bool:
+    """MTT S4000 (mp_22) and S5000 (mp_31+) natively support bfloat16."""
     from . import runtime
 
     if not runtime.is_available():
         return False
-    major, minor = runtime.get_device_capability()
-    return (major, minor) >= (2, 2)
+    return runtime.get_arch_capabilities(device).has_bf16
+
+
+def is_fp8_supported(device=None) -> bool:
+    """MTT S5000 / PH1 (mp_31+) natively supports FP8 tensor-core GEMM."""
+    from . import runtime
+
+    if not runtime.is_available():
+        return False
+    return runtime.get_arch_capabilities(device).has_fp8
 
 
 class autocast(tp.amp.autocast):

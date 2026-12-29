@@ -1,8 +1,17 @@
 __pycache__/
 *.pyc
+*.pyo
 *.so
 *.o
+*.d
+*.gch
+*.pch
 *.egg-info/
 build/
 dist/
 .pytest_cache/
+.ruff_cache/
+.cache/
+compile_commands.json
+.tp_musify_stamp.json
+musified/

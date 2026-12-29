@@ -12,6 +12,7 @@
 
 #include "Device.h"
 #include "Exception.h"
+#include "MusaFallbackAudit.h"
 
 namespace tensorplay {
 namespace musa {
@@ -51,6 +52,9 @@ std::pair<int, int> capability(int index);
 // Full cached device properties for ``index``.
 const DeviceProperties& device_properties(int index);
 
+// Runtime architecture capability traits for ``index`` (mp_22 vs mp_31/mp_32).
+const ArchCaps& arch_caps(int index);
+
 // Device index a tensor on this backend lives on (a negative index means the
 // current device).
 int index_of(const Device& device);
@@ -64,6 +68,17 @@ bool allow_tf32_blas() noexcept;
 void set_allow_tf32_blas(bool enabled) noexcept;
 bool allow_tf32_dnn() noexcept;
 void set_allow_tf32_dnn(bool enabled) noexcept;
+
+// Global Scaled Dot-Product Attention (SDPA) backend toggles.
+bool flash_sdp_enabled() noexcept;
+void set_flash_sdp_enabled(bool enabled) noexcept;
+bool mem_efficient_sdp_enabled() noexcept;
+void set_mem_efficient_sdp_enabled(bool enabled) noexcept;
+bool math_sdp_enabled() noexcept;
+void set_math_sdp_enabled(bool enabled) noexcept;
+
+// Flush any queued host-side launches on ``index`` (no-op for direct launches).
+void flush_launches(int index);
 
 // Make ``index`` the current device for the guard's lifetime.
 class DeviceGuard {

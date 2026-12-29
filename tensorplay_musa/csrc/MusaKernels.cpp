@@ -29,14 +29,18 @@ std::optional<int> dtype_code(DType dtype) {
 }
 
 bool native_float(DType dtype, int index) {
-    if (dtype == DType::Float32 || dtype == DType::Float16) return true;
-    if (dtype == DType::BFloat16) return true;
+    if (dtype == DType::Float32 || dtype == DType::Float16 || dtype == DType::Float64) return true;
+    if (dtype == DType::BFloat16) {
+        return index >= 0 && index < device_count() ? arch_caps(index).has_bf16 : true;
+    }
     return false;
 }
 
 bool native_dtype(DType dtype, int index) {
-    if (dtype_code(dtype)) return true;
-    return false;
+    if (dtype == DType::BFloat16) {
+        return index >= 0 && index < device_count() ? arch_caps(index).has_bf16 : true;
+    }
+    return dtype_code(dtype).has_value();
 }
 
 Tensor empty_on(const std::vector<int64_t>& sizes, DType dtype, int index) {
@@ -53,20 +57,58 @@ void strided_copy(const Tensor& dst, const Tensor& src) {
     const int index = index_of(dst.device());
     const auto sizes = dst.sizes().vec();
     TP_CHECK(sizes == src.sizes().vec(), "MUSA strided copy: shape mismatch");
+    if (dst.is_contiguous() && src.is_contiguous()) {
+        copy_on_device(dst.data_ptr(), src.data_ptr(),
+                       static_cast<size_t>(dst.numel()) * elementSize(dst.dtype()), index);
+        return;
+    }
+
     const auto dst_strides = dst.strides();
     auto src_strides = src.strides();
-    // A source axis of size 1 broadcasts over the destination.
-    std::vector<int64_t> dims = sizes;
-    std::vector<int64_t> dstr = dst_strides;
     std::vector<int64_t> sstr(src_strides.begin(), src_strides.end());
-    if (sstr.size() < dims.size()) sstr.insert(sstr.begin(), dims.size() - sstr.size(), 0);
+    if (sstr.size() < sizes.size()) sstr.insert(sstr.begin(), sizes.size() - sstr.size(), 0);
+
+    // Drop size-1 axes and coalesce adjacent dimensions that share a linear
+    // stride progression in BOTH dst and src, supporting arbitrary rank (> 8).
+    std::vector<int64_t> c_sizes, c_dstr, c_sstr;
+    c_sizes.reserve(sizes.size());
+    c_dstr.reserve(sizes.size());
+    c_sstr.reserve(sizes.size());
+    for (size_t d = 0; d < sizes.size(); ++d) {
+        if (sizes[d] == 1) continue;
+        if (!c_sizes.empty() && c_dstr.back() == dst_strides[d] * sizes[d] &&
+            c_sstr.back() == sstr[d] * sizes[d]) {
+            c_sizes.back() *= sizes[d];
+            c_dstr.back() = dst_strides[d];
+            c_sstr.back() = sstr[d];
+        } else {
+            c_sizes.push_back(sizes[d]);
+            c_dstr.push_back(dst_strides[d]);
+            c_sstr.push_back(sstr[d]);
+        }
+    }
+    if (c_sizes.empty()) {
+        c_sizes.push_back(1);
+        c_dstr.push_back(0);
+        c_sstr.push_back(0);
+    }
+
+    // If still > kMaxMusaDims after coalescing, recursively slice along outer dim
+    // so we NEVER overflow Geo::sizes[kMaxMusaDims].
+    if (static_cast<int>(c_sizes.size()) > kMaxMusaDims) {
+        for (int64_t i = 0; i < dst.size(0); ++i) {
+            strided_copy(dst.select(0, i), src.select(0, i));
+        }
+        return;
+    }
+
     Geo g;
-    g.nd = static_cast<int>(dims.size());
+    g.nd = static_cast<int>(c_sizes.size());
     g.n = dst.numel();
     for (int d = 0; d < g.nd; ++d) {
-        g.sizes[d] = dims[d];
-        g.c_stride[d] = dstr[d];
-        g.a_stride[d] = sstr[d];
+        g.sizes[d] = c_sizes[static_cast<size_t>(d)];
+        g.c_stride[d] = c_dstr[static_cast<size_t>(d)];
+        g.a_stride[d] = c_sstr[static_cast<size_t>(d)];
     }
     if (g.nd == 1 && g.c_stride[0] == 1 && g.a_stride[0] == 1) {
         copy_on_device(dst.data_ptr(), src.data_ptr(),

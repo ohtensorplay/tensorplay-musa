@@ -11,7 +11,55 @@
 #include <musa_fp16.h>
 #include <musa_bf16.h>
 
+// Architecture feature traits (mp_22 S4000 vs mp_31/mp_32 S5000/PH1).
+// Legacy mp_10/S80 is intentionally dropped.
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 310)
+#define TPM_WARP_SIZE 32
+#define TPM_HAS_FP8_MMA 1
+#define TPM_HAS_TME 1
+#define TPM_HAS_SQMMA 1
+#elif defined(__MUSA_ARCH__)
+#define TPM_WARP_SIZE 128
+#define TPM_HAS_FP8_MMA 0
+#define TPM_HAS_TME 0
+#define TPM_HAS_SQMMA 0
+#else
+#define TPM_WARP_SIZE 32
+#define TPM_HAS_FP8_MMA 0
+#define TPM_HAS_TME 0
+#define TPM_HAS_SQMMA 0
+#endif
+
 namespace tpm {
+
+// 64-bit safe 1D thread index and grid-stride helpers (safe for > 2^31 elements).
+__device__ __forceinline__ int64_t global_idx_1d() {
+    return static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+           static_cast<int64_t>(threadIdx.x);
+}
+
+__device__ __forceinline__ int64_t global_stride_1d() {
+    return static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+}
+
+inline unsigned int safe_grid_1d(int64_t n, int block = 256, int64_t max_blocks = 65535) {
+    if (n <= 0) return 0u;
+    int64_t blocks = (n + block - 1) / block;
+    if (blocks > max_blocks) blocks = max_blocks;
+    return static_cast<unsigned int>(blocks);
+}
+
+// N-D flip/roll/pad descriptor shared with host MusaKernels.h.
+struct NdInfo {
+    int nd;
+    int64_t n;
+    int64_t out_sizes[8];
+    int64_t in_sizes[8];
+    int64_t in_strides[8];
+    int64_t pad_left[8];
+    int64_t shifts[8];
+    int flip_mask;
+};
 
 // Stable dtype codes; the host maps DType onto these and nothing else changes
 // when the runtime's enum grows.
@@ -532,12 +580,12 @@ __device__ __forceinline__ float binary_apply(int op, float a, float b) {
             return r;
         }
         case BIN_LOGADDEXP: {
-            if (a == b && isinf(a)) return a;
+            if (a == b && std::isinf(a)) return a;
             float m = fmaxf(a, b);
             return m + log1pf(expf(-fabsf(a - b)));
         }
         case BIN_LOGADDEXP2: {
-            if (a == b && isinf(a)) return a;
+            if (a == b && std::isinf(a)) return a;
             float m = fmaxf(a, b);
             return m + log2f(1.0f + exp2f(-fabsf(a - b)));
         }
@@ -565,12 +613,12 @@ __device__ __forceinline__ double binary_apply_f64(int op, double a, double b) {
             return r;
         }
         case BIN_LOGADDEXP: {
-            if (a == b && isinf(a)) return a;
+            if (a == b && std::isinf(a)) return a;
             double m = fmax(a, b);
             return m + log1p(exp(-fabs(a - b)));
         }
         case BIN_LOGADDEXP2: {
-            if (a == b && isinf(a)) return a;
+            if (a == b && std::isinf(a)) return a;
             double m = fmax(a, b);
             return m + log2(1.0 + exp2(-fabs(a - b)));
         }

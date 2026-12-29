@@ -1,10 +1,9 @@
 name: build_and_test
 
-# Structure tests on every push and pull request: the kernel sources and their
-# loader contract, the graph bridge driven against stand-in bindings, the
-# settings parsing, and the missing-toolkit error path. The numeric kernel legs
-# compare against the same computation on the host and skip themselves on
-# hosted runners, where neither the MUSA SDK nor a device is present.
+# Hosted CI static/contract/pure-Python verification: symbol contract check,
+# musify determinism, entry points, zero-eager torch/triton import gate, and
+# non-hardware pytest suite. Hardware tests (@pytest.mark.musa_hw) run on
+# Moore Threads MTT S4000/S5000 runners.
 
 on:
   push:
@@ -20,7 +19,7 @@ jobs:
       matrix:
         python: ["3.11", "3.13"]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
@@ -28,26 +27,32 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-      - name: Install package and test dependencies
+      - name: Install package and dev dependencies
+        env:
+          TP_MUSA_SKIP_NATIVE: "1"
         run: |
           python -m pip install --disable-pip-version-check --upgrade pip
-          python -m pip install --disable-pip-version-check -e .[dev]
-      - name: Check backend registration
+          python -m pip install --disable-pip-version-check "scikit-build-core>=0.10" "cmake<4.0" ninja
+          python -m pip install --disable-pip-version-check --no-build-isolation -e ".[dev]"
+      - name: Static contract, entry points & zero-eager-import checks
         run: |
-          # Discovery for this package goes through entry points, so a target
-          # that no longer resolves is a release-blocking failure even though
-          # importing the package by hand still works.
+          python tools/check_symbol_contract.py
           python - <<'PY'
+          import sys
           from importlib.metadata import entry_points
 
           for group, name in (
               ("tensorplay.backends", "musa"),
+              ("tensorplay_compiler_backends", "musa"),
               ("tensorplay.distributed.backends", "mccl"),
           ):
               matches = [e for e in entry_points(group=group) if e.name == name]
               assert matches, f"{group} declares no {name}"
               matches[0].load()
-          print("backend entry points resolve")
+
+          assert "torch" not in sys.modules, "import tensorplay_musa eagerly imported torch!"
+          assert "triton" not in sys.modules, "import tensorplay_musa eagerly imported triton!"
+          print("Entry points & zero-eager-import gate: OK")
           PY
-      - name: Run tests
-        run: python -m pytest tests/ -q
+      - name: Run pure-Python tests (skipping hardware-only musa_hw suite)
+        run: python -m pytest tests/ -m "not musa_hw" -q
