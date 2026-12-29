@@ -13,9 +13,11 @@ Two-stage hybrid pipeline modeled on ``tensorplay-npu`` v0.2.0:
 from __future__ import annotations
 
 import logging
+import sys
 from collections.abc import Callable
 from typing import Any
 
+from .pointwise_fusion import fuse_musa_graph_module
 from .runtime import MUSAGraphRunner, musagraph_skip_reason
 from .settings import CompilationSettings
 
@@ -94,13 +96,25 @@ def _backend(
     is_backward = bool(getattr(graph_module, "meta", {}).get("aot_backward", False))
 
     used_stax = False
+    used_native_fusion = False
     compiled: Callable[..., Any] = graph_module
     if settings.use_stax:
         compiled, used_stax = _lower_with_stax(
             graph_module, example_inputs, settings, dynamic=dynamic
         )
+    if not used_stax and settings.fusion:
+        compiled, used_native_fusion = fuse_musa_graph_module(
+            compiled,
+            example_inputs,
+            pass_through_build_failures=bool(settings.pass_through_build_failures),
+        )
 
-    stage1_tag = "musa-stax" if used_stax else "musa-eager"
+    if used_stax:
+        stage1_tag = "musa-stax"
+    elif used_native_fusion:
+        stage1_tag = "musa-fused"
+    else:
+        stage1_tag = "musa-eager"
 
     if settings.use_musagraph:
         skip = musagraph_skip_reason(graph_module, example_inputs, dynamic=dynamic)
@@ -152,23 +166,27 @@ _backend.trace_decompositions = _trace_decompositions  # type: ignore[attr-defin
 _backend.partition_fn = _partition_fn  # type: ignore[attr-defined]
 _backend.pre_grad_fn = _pre_grad_fn  # type: ignore[attr-defined]
 
-try:
-    from tensorplay.compiler import BackendCapabilities, declares_capabilities
+def _decorate_capabilities(fn: Any) -> Any:
+    if "tensorplay.compiler" not in sys.modules:
+        return fn
+    try:
+        from tensorplay.compiler import BackendCapabilities, declares_capabilities
 
-    backend = declares_capabilities(
-        BackendCapabilities(
-            optional_deps=(),
-        )
-    )(_backend)
-except ImportError:
-    backend = _backend
+        return declares_capabilities(BackendCapabilities(optional_deps=()))(fn)
+    except Exception:
+        return fn
+
+
+backend = _decorate_capabilities(_backend)
 
 
 def register() -> None:
     """Register ``musa`` (plus ``stax_musa`` and ``musa_inductor`` aliases) with ``tensorplay.compiler``."""
+    global backend
     try:
         import tensorplay as tp
 
+        backend = _decorate_capabilities(_backend)
         reg = tp.compiler.register_backend
         listed = set(tp.compiler.list_backends())
     except Exception:

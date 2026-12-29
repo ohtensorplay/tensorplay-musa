@@ -350,7 +350,18 @@ def _tensor_record_stream(self, stream) -> None:
 
 
 def _patch_optim_for_musa() -> None:
-    """Register ``musa`` in TensorPlay's foreach / fused / capturable optimizer lists."""
+    """Register ``musa`` in TensorPlay's foreach/fused/capturable and fused-norm allowlists."""
+    try:
+        from tensorplay.nn import functional as _nn_functional
+
+        fused_rms_devs = getattr(_nn_functional, "_FUSED_RMS_NORM_DEVICES", None)
+        if isinstance(fused_rms_devs, frozenset) and "musa" not in fused_rms_devs:
+            _nn_functional._FUSED_RMS_NORM_DEVICES = fused_rms_devs | frozenset(
+                ("musa", "privateuse1")
+            )
+    except Exception:
+        pass
+
     try:
         from tensorplay.optim import adam as _adam_mod
         from tensorplay.optim import optimizer as _opt_mod
@@ -428,22 +439,30 @@ def load(verbose: bool = False) -> None:
             tp._register_device_module("musa", runtime)
         if not hasattr(tp.Tensor, "record_stream"):
             tp.Tensor.record_stream = _tensor_record_stream
-        if hasattr(tp, "backends"):
-            tp.backends.musa = runtime.musa_backend
+        backend_ns = getattr(runtime, "musa_backend", None)
+        if hasattr(tp, "backends") and backend_ns is not None:
+            tp.backends.musa = backend_ns
 
         from . import distributed as _distributed
 
-        _distributed.register()
+        reg_dist = getattr(_distributed, "register", None)
+        if callable(reg_dist):
+            reg_dist()
 
-        from . import compiler as _compiler
+        from .compiler.backend import register as _register_compiler_backend
+        from .compiler.stax_musa import (
+            register_stax_musa_backend as _register_stax_musa_backend,
+        )
 
-        _compiler.register()
-        _compiler.register_stax_musa_backend(eager=False)
+        _register_compiler_backend()
+        _register_stax_musa_backend(eager=False)
         _patch_optim_for_musa()
 
         from . import mega_ops as _mega_ops
 
-        _mega_ops.register_mega_backend()
+        reg_mega = getattr(_mega_ops, "register_mega_backend", None)
+        if callable(reg_mega):
+            reg_mega()
 
         custom = os.environ.get("TP_MUSA_CUSTOM_OPS")
         if custom:

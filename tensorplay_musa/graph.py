@@ -127,13 +127,19 @@ class MUSAGraph:
     """
 
     def __init__(self) -> None:
-        handle = _library().tp_musa_graph_create()
+        lib = _library()
+        handle = lib.tp_musa_graph_create()
         if not handle:
             raise RuntimeError("could not allocate MUSA graph handle")
         self._handle = int(handle)
+        self._handle_ptr = ctypes.c_void_p(self._handle)
+        self._raw_replay = lib.tp_musa_graph_replay
+        self._raw_cur_stream = lib.tp_musa_current_stream
         self._outputs = None
         self._capture_stream: Stream | None = None
+        self._capture_device: int = 0
         self._capturing_device: int | None = None
+        self._ready_cached: bool = False
 
     @property
     def ready(self) -> bool:
@@ -161,6 +167,8 @@ class MUSAGraph:
         target_stream = stream if stream is not None else capture_stream
         s = target_stream if target_stream is not None else current_stream()
         self._capture_stream = s
+        self._capture_device = s.device_index
+        self._ready_cached = False
         _check(
             _library().tp_musa_graph_capture_begin(
                 ctypes.c_void_p(self._handle),
@@ -187,7 +195,8 @@ class MUSAGraph:
 
     def capture_end(self) -> None:
         try:
-            _check(_library().tp_musa_graph_capture_end(ctypes.c_void_p(self._handle)))
+            _check(_library().tp_musa_graph_capture_end(self._handle_ptr))
+            self._ready_cached = True
         finally:
             self._clear_capturing_flag()
 
@@ -221,20 +230,21 @@ class MUSAGraph:
         *,
         replay_stream: Stream | None = None,
     ) -> None:
-        if not self.ready:
+        if not (self._ready_cached or self.ready):
             raise RuntimeError("nothing has been recorded yet")
         target = stream if stream is not None else replay_stream
-        s = target if target is not None else current_stream()
-        _check(
-            _library().tp_musa_graph_replay(
-                ctypes.c_void_p(self._handle),
-                ctypes.c_void_p(s.musa_stream),
-            )
-        )
+        if target is None:
+            raw_s = self._raw_cur_stream(self._capture_device)
+            rc = self._raw_replay(self._handle_ptr, raw_s)
+        else:
+            rc = self._raw_replay(self._handle_ptr, ctypes.c_void_p(target.musa_stream))
+        if rc != 0:
+            _check(rc)
 
     def reset(self) -> None:
         self._clear_capturing_flag()
-        _check(_library().tp_musa_graph_reset(ctypes.c_void_p(self._handle)))
+        self._ready_cached = False
+        _check(_library().tp_musa_graph_reset(self._handle_ptr))
         self._outputs = None
         self._capture_stream = None
 
@@ -246,8 +256,9 @@ class MUSAGraph:
 
     def _abandon(self) -> None:
         self._clear_capturing_flag()
+        self._ready_cached = False
         try:
-            _library().tp_musa_graph_reset(ctypes.c_void_p(self._handle))
+            _library().tp_musa_graph_reset(self._handle_ptr)
         except Exception:
             pass
         self._outputs = None

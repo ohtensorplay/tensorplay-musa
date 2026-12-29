@@ -627,6 +627,11 @@ class MUSAGraphRunner:
         self._promotions_by_sig: dict[tuple[Any, ...], int] = {}
         self._disabled_sigs: set[tuple[Any, ...]] = set()
         self._disabled_all = False
+        self._last_entry: _GraphEntry | None = None
+        self._clone_outputs = bool(settings.clone_outputs)
+        from ..graph import _CAPTURE_TLS
+
+        self._capture_tls = _CAPTURE_TLS
 
     @staticmethod
     def _infer_device(example_inputs: Sequence[Any]) -> int:
@@ -641,6 +646,7 @@ class MUSAGraphRunner:
         return self._manager
 
     def clear_cache(self) -> None:
+        self._last_entry = None
         self._manager.clear()
         self._staged_by_sig.clear()
         self._promotions_by_sig.clear()
@@ -650,10 +656,30 @@ class MUSAGraphRunner:
         if kwargs or self._disabled_all:
             return self._fn(*args, **kwargs)
 
-        tp = _tp()
-        is_capturing = getattr(tp.musa, "is_current_stream_capturing", None)
-        if callable(is_capturing) and is_capturing(self._device_index):
+        counts = getattr(self._capture_tls, "counts", None)
+        if counts and counts.get(self._device_index, 0) > 0:
             return self._fn(*args)
+
+        # Zero-overhead steady-state fast path: when all inputs are unchanged
+        # unstaged tensors at their exact captured addresses (common in decode
+        # & benchmark loops), replay immediately without rebuilding layout tuples.
+        last = self._last_entry
+        if last is not None and not last.staged_pairs and len(last.unstaged_checks) == len(args):
+            ptr_match = True
+            for pos, recorded_ptr in last.unstaged_checks:
+                arg = args[pos]
+                if not _is_tensor(arg) or int(arg.data_ptr()) != recorded_ptr:
+                    ptr_match = False
+                    break
+            if ptr_match:
+                try:
+                    return self._manager.replay(
+                        last, args, clone_outputs=self._clone_outputs
+                    )
+                except _MUSAGraphOutputAliased:
+                    return self._manager.replay(
+                        last, args, clone_outputs=self._clone_outputs
+                    )
 
         sig = _layout_signature(args)
         if sig in self._disabled_sigs:
@@ -661,15 +687,17 @@ class MUSAGraphRunner:
 
         entry = self._manager.get(sig)
         if entry is not None:
+            self._last_entry = entry
             try:
                 return self._manager.replay(
-                    entry, args, clone_outputs=self._settings.clone_outputs
+                    entry, args, clone_outputs=self._clone_outputs
                 )
             except _MUSAGraphOutputAliased:
                 return self._manager.replay(
-                    entry, args, clone_outputs=self._settings.clone_outputs
+                    entry, args, clone_outputs=self._clone_outputs
                 )
             except MUSAGraphInputDrift as drift:
+                self._last_entry = None
                 count = self._promotions_by_sig.get(sig, 0) + 1
                 if count > _PROMOTION_LIMIT:
                     self._disabled_sigs.add(sig)
@@ -687,8 +715,9 @@ class MUSAGraphRunner:
                 staged_positions=staged,
                 warmup_on_copies=self._writes_inputs,
             )
+            self._last_entry = entry
             out = _materialize_outputs(
-                entry, clone_outputs=self._settings.clone_outputs
+                entry, clone_outputs=self._clone_outputs
             )
             if entry.single_output:
                 return out[0]

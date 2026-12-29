@@ -530,3 +530,10 @@ class _MusaBackendNamespace:
 
 
 musa_backend = _MusaBackendNamespace()
+
+# If ``tensorplay_musa.load()`` ran via autoload while this module was mid-import,
+# finish mounting ``tp.backends.musa`` now that ``musa_backend`` is defined.
+from . import is_loaded as _is_musa_loaded  # noqa: E402
+
+if _is_musa_loaded() and hasattr(tp, "backends") and not hasattr(tp.backends, "musa"):
+    tp.backends.musa = musa_backend

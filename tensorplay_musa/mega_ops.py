@@ -24,6 +24,7 @@ __all__ = [
     "register_mega_backend",
     "register_mega_ops",
     "register_serve_backend",
+    "register_tile_backend",
     "register_vmm_backend",
     "unregister_mega_backend",
 ]
@@ -67,9 +68,26 @@ def _musa_fused_rope(
 ) -> tuple[tp.Tensor, tp.Tensor]:
     if not interleaved:
         try:
-            return tp.fused_rope(query, key, cos, sin, position_offset)
+            return tp.fused_rope(query, key, cos, sin, int(position_offset))
         except Exception:
             pass
+        half_dim = int(query.shape[-1]) // 2
+        if (
+            query.device.type == "musa"
+            and cos.dim() == 2
+            and sin.dim() == 2
+            and int(cos.shape[-1]) == half_dim
+            and int(sin.shape[-1]) == half_dim
+        ):
+            rot_fn = getattr(tp, "rotary_embedding", None)
+            if callable(rot_fn):
+                try:
+                    return (
+                        rot_fn(query, cos, sin, int(position_offset)),
+                        rot_fn(key, cos, sin, int(position_offset)),
+                    )
+                except Exception:
+                    pass
     from tensorplay.ops.mega import _default_fused_rope
 
     return _default_fused_rope(
@@ -85,7 +103,9 @@ def _musa_fused_rope(
 def _musa_swiglu(x_or_gate: tp.Tensor, up: tp.Tensor | None = None) -> tp.Tensor:
     tp_ops = getattr(tp.ops, "tp", None)
     if up is None:
-        silu_and_mul = getattr(tp_ops, "silu_and_mul", None) if tp_ops is not None else None
+        silu_and_mul = (
+            getattr(tp_ops, "silu_and_mul", None) if tp_ops is not None else None
+        )
         if callable(silu_and_mul):
             try:
                 return silu_and_mul(x_or_gate)
@@ -93,12 +113,13 @@ def _musa_swiglu(x_or_gate: tp.Tensor, up: tp.Tensor | None = None) -> tp.Tensor
                 pass
         gate, up_part = x_or_gate.chunk(2, dim=-1)
         return F.silu(gate) * up_part
-    silu_mul = getattr(tp_ops, "silu_mul", None) if tp_ops is not None else None
-    if callable(silu_mul):
-        try:
-            return silu_mul(x_or_gate, up)
-        except Exception:
-            pass
+    for op_name in ("fused_swiglu", "silu_mul"):
+        fn = getattr(tp_ops, op_name, None) if tp_ops is not None else None
+        if callable(fn):
+            try:
+                return fn(x_or_gate, up)
+            except Exception:
+                pass
     return F.silu(x_or_gate) * up
 
 
@@ -165,6 +186,22 @@ def _musa_varlen_flash_attn(
     )
 
 
+_BLOCK_OFFSET_CACHE: dict[tuple[str, int, int], tp.Tensor] = {}
+
+
+def _block_offsets(device: tp.device, block_size: int) -> tp.Tensor:
+    idx = 0 if device.index is None or device.index < 0 else int(device.index)
+    key = (device.type, idx, int(block_size))
+    cached = _BLOCK_OFFSET_CACHE.get(key)
+    if cached is not None:
+        return cached
+    # Construct from CPU range + single H2D copy (zero arange host fallback,
+    # amortized across all subsequent decode steps).
+    t = tp.tensor(list(range(int(block_size))), dtype=tp.int64, device=device)
+    _BLOCK_OFFSET_CACHE[key] = t
+    return t
+
+
 def _musa_paged_attention(
     query: tp.Tensor,
     key_cache: tp.Tensor,
@@ -177,7 +214,7 @@ def _musa_paged_attention(
     window_size: tuple[int, int] = (-1, -1),
     softcap: float = 0.0,
 ) -> tp.Tensor:
-    """Gather paged KV slots and dispatch through muDNN FlashAttention."""
+    """Gather paged KV slots via native ``index_select`` and dispatch to MUSA FlashAttention."""
     squeeze_q = query.dim() == 3
     q4 = query.unsqueeze(2) if squeeze_q else query
     batch, num_heads, q_len, head_dim = q4.shape
@@ -203,34 +240,44 @@ def _musa_paged_attention(
 
     flat_k = key_cache.reshape(-1, num_kv_heads, head_dim)
     flat_v = value_cache.reshape(-1, num_kv_heads, v_dim)
-    seq_lens = [int(seqused_k[b].item()) for b in range(batch)]
+    seq_lens = [int(x) for x in seqused_k.cpu().reshape(-1).tolist()]
     repeat_factor = num_heads // num_kv_heads if num_heads % num_kv_heads == 0 else 1
+    offsets = _block_offsets(q4.device, block_size).unsqueeze(0)
     outputs: list[tp.Tensor] = []
 
     for b in range(batch):
         kv_len = seq_lens[b]
         if kv_len <= 0:
             outputs.append(
-                tp.zeros((1, num_heads, q_len, v_dim), dtype=q4.dtype, device=q4.device)
+                tp.empty((1, num_heads, q_len, v_dim), dtype=q4.dtype, device=q4.device).zero_()
             )
             continue
         n_blocks = (kv_len + block_size - 1) // block_size
-        blocks = block_table[b, :n_blocks].long()
-        offsets = tp.arange(block_size, device=q4.device, dtype=tp.int64)
-        slots = (blocks.unsqueeze(1) * block_size + offsets.unsqueeze(0)).reshape(-1)[:kv_len]
-        kb = flat_k[slots].transpose(0, 1).unsqueeze(0)
-        vb = flat_v[slots].transpose(0, 1).unsqueeze(0)
-        if repeat_factor > 1:
-            kb = kb.repeat_interleave(repeat_factor, dim=1)
-            vb = vb.repeat_interleave(repeat_factor, dim=1)
+        blocks = block_table[b, :n_blocks].to(tp.int64)
+        slots = (blocks.unsqueeze(1) * block_size + offsets).reshape(-1)[:kv_len]
+        # Native GPU index_select avoids index.Tensor host fallbacks completely.
+        kb = flat_k.index_select(0, slots).transpose(0, 1).unsqueeze(0)
+        vb = flat_v.index_select(0, slots).transpose(0, 1).unsqueeze(0)
         qb = q4[b : b + 1]
         use_causal = bool(causal and q_len > 1 and q_len == kv_len)
-        ob = F.scaled_dot_product_attention(
-            qb, kb, vb, scale=attn_scale, is_causal=use_causal
-        )
-        outputs.append(ob.to(q4.dtype))
+        if repeat_factor > 1:
+            try:
+                ob = F.scaled_dot_product_attention(
+                    qb, kb, vb, scale=attn_scale, is_causal=use_causal, enable_gqa=True
+                )
+            except Exception:
+                kb_rep = kb.repeat_interleave(repeat_factor, dim=1)
+                vb_rep = vb.repeat_interleave(repeat_factor, dim=1)
+                ob = F.scaled_dot_product_attention(
+                    qb, kb_rep, vb_rep, scale=attn_scale, is_causal=use_causal
+                )
+        else:
+            ob = F.scaled_dot_product_attention(
+                qb, kb, vb, scale=attn_scale, is_causal=use_causal
+            )
+        outputs.append(ob if ob.dtype == q4.dtype else ob.to(q4.dtype))
 
-    result = tp.cat(outputs, dim=0)
+    result = outputs[0] if len(outputs) == 1 else tp.cat(outputs, dim=0)
     return result.squeeze(2) if squeeze_q else result
 
 
@@ -261,6 +308,7 @@ def _musa_fp8_mm(
     out_dtype: Any = None,
     use_fast_accum: bool = False,
 ) -> tp.Tensor:
+    target_dtype = out_dtype if out_dtype is not None else tp.bfloat16
     if x.device.type == "musa":
         from . import ops as musa_ops
 
@@ -271,7 +319,7 @@ def _musa_fp8_mm(
                 scale_a,
                 scale_b,
                 bias=bias,
-                out_dtype=out_dtype,
+                out_dtype=target_dtype,
                 use_fast_accum=use_fast_accum,
             )
         except Exception:
@@ -284,7 +332,7 @@ def _musa_fp8_mm(
         scale_a,
         scale_b,
         bias=bias,
-        out_dtype=out_dtype,
+        out_dtype=target_dtype,
         use_fast_accum=use_fast_accum,
     )
 
@@ -567,18 +615,41 @@ def register_serve_backend(*, priority: int = 50) -> bool:
     return True
 
 
+def register_tile_backend(*, eager: bool = False) -> bool:
+    """Register :class:`MusaTileProvider` lazily (or eagerly when ``eager=True``).
+
+    When ``eager=False``, installs Stax's lazy registration hook without
+    importing ``triton``; if ``dsl_kernels`` is already imported, registers
+    immediately.
+    """
+    import sys
+
+    from .compiler import stax_musa
+
+    dsl_loaded = (
+        "tensorplay.compiler.backends.stax.kernel_providers.dsl_kernels"
+        in sys.modules
+    )
+    if eager or dsl_loaded:
+        return stax_musa.register_musa_tile_provider()
+    stax_musa.register_stax_musa_backend(eager=False)
+    return True
+
+
 def register_mega_backend(*, priority: int = 10) -> dict[str, Any]:
-    """Register MUSA ops, MUSAGraph, VMM probe, and GraphRuntime backend."""
+    """Register MUSA ops, MUSAGraph, VMM probe, GraphRuntime, and TileProvider."""
     ops = register_mega_ops(priority=priority)
     graph_ok = register_graph_backend()
     vmm_ok = register_vmm_backend()
     serve_ok = register_serve_backend()
+    tile_ok = register_tile_backend(eager=False)
     return {
         "backend": "musa",
         "ops": ops,
         "graph_registered": graph_ok,
         "vmm_registered": vmm_ok,
         "serve_registered": serve_ok,
+        "tile_provider_registered": tile_ok,
     }
 
 
@@ -596,3 +667,23 @@ def unregister_mega_backend() -> None:
     unreg_vmm = getattr(_cache_mod, "unregister_vmm_backend", None)
     if callable(unreg_vmm):
         unreg_vmm("musa")
+    try:
+        from tensorplay.serve import backends as _serve_backends
+
+        unreg_serve = getattr(_serve_backends, "unregister_serve_backend", None)
+        if callable(unreg_serve):
+            unreg_serve("musa")
+    except Exception:
+        pass
+    from .compiler import stax_musa
+
+    stax_musa.unregister_musa_tile_provider()
+
+
+# If ``tensorplay_musa.load()`` ran via autoload while this module was mid-import
+# (e.g. ``from tensorplay_musa import mega_ops`` before ``import tensorplay``),
+# complete Layer 0 registration now that all definitions are ready.
+from . import is_loaded as _is_musa_loaded  # noqa: E402
+
+if _is_musa_loaded():
+    register_mega_backend()
