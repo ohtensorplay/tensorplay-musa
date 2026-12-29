@@ -8,7 +8,24 @@ name: build_and_test
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "devdoc/**"
+      - "**/*.md"
+      - "AGENTS.md"
+      - "LICENSE*"
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "devdoc/**"
+      - "**/*.md"
+      - "AGENTS.md"
+      - "LICENSE*"
+  workflow_dispatch:
+
+concurrency:
+  group: build-and-test-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions: read-all
 
@@ -20,6 +37,12 @@ jobs:
         python: ["3.11", "3.13"]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      PIP_EXTRA_INDEX_URL: ${{ vars.PIP_EXTRA_INDEX_URL || secrets.PIP_EXTRA_INDEX_URL || 'https://download.tensorplay.cn/simple' }}
+      TENSORPLAY_SPEC: ${{ vars.TENSORPLAY_SPEC || secrets.TENSORPLAY_SPEC || '' }}
+      PIP_DEFAULT_TIMEOUT: "120"
+      PIP_RETRIES: "5"
+      UV_HTTP_TIMEOUT: "120"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -31,9 +54,34 @@ jobs:
         env:
           TP_MUSA_SKIP_NATIVE: "1"
         run: |
-          python -m pip install --disable-pip-version-check --upgrade pip
-          python -m pip install --disable-pip-version-check "scikit-build-core>=0.10" "cmake<4.0" ninja
-          python -m pip install --disable-pip-version-check --no-build-isolation -e ".[dev]"
+          set -euo pipefail
+          pip_retry() {
+            local attempt
+            for attempt in 1 2 3 4; do
+              if python -m pip install --disable-pip-version-check "$@"; then
+                return 0
+              fi
+              if (( attempt < 4 )); then
+                echo "pip install failed (attempt ${attempt}/4); retrying..." >&2
+                sleep "$((attempt * 5))"
+              fi
+            done
+            return 1
+          }
+          tag="$(python -c 'import sys; print(f"cp{sys.version_info.major}{sys.version_info.minor}")')"
+          spec="$TENSORPLAY_SPEC"
+          if [ -z "$spec" ]; then
+            spec="$(curl -fsSL --retry 4 --retry-delay 3 --connect-timeout 20 --max-time 60 "${PIP_EXTRA_INDEX_URL%/}/tensorplay/" 2>/dev/null | python -c "import re,sys; html=sys.stdin.read().replace('%2B','+'); vers=sorted(set(re.findall(r'tensorplay-(1\.\d+\.0\.dev\d+)\+cpu-${tag}-${tag}-manylinux', html))); print(f'tensorplay=={vers[-1]}+cpu' if vers else '')" || true)"
+          fi
+          if [ -n "$spec" ]; then
+            echo "Installing TensorPlay spec: $spec"
+            pip_retry --pre "$spec"
+          else
+            echo "Installing TensorPlay fallback from PyPI"
+            env -u PIP_EXTRA_INDEX_URL python -m pip install --disable-pip-version-check tensorplay
+          fi
+          pip_retry "scikit-build-core>=0.10" "cmake<4.0" ninja
+          pip_retry --no-build-isolation -e ".[dev]"
       - name: Static contract, entry points & zero-eager-import checks
         run: |
           python tools/check_symbol_contract.py
