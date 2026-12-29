@@ -46,10 +46,10 @@ print(y.item())
 | **运行时与派发开销** | 极薄 StableABI v1.0 C++ 插件（零主仓补丁），完整接入 `pinned_allocator`/`record_stream`、`RTLD_GLOBAL` 裸分配器 ABI（`tp_musa_raw_alloc`/`delete`）及内置 **主机回退审计器**（`count_host_fallbacks` / `forbid_host_fallbacks`） |
 | **构建与开发效率（磨刀）** | CMake + Ninja + `ccache`（覆盖宿主 C++ 与 `mcc`）+ 高速链接器（`mold`/`lld`/`gold`）+ Clang 懒加载 PCH + 拆分编译单元 + 架构裁剪（`TP_MUSA_ARCH_LIST`）+ `--offload-compress` + 确定性内容哈希 `musify` + 零冻结依赖审计 |
 | **架构感知内核（`mp_22` vs `mp_31`）** | 一等运行时与编译期架构特征：`mp_22`（S4000，`warp_size=128`）与 `mp_31`/`mp_32`（S5000/PH1，`warp_size=32`、TME、SQMMA、原生 FP8），全链路 64-bit 索引防护（`>2^31` 安全）与动态 `load_custom_ops` 插件通道 |
-| **编译栈与整图捕获** | 统一两阶段 `backend="musa"`：**Stax Gen-3**（懒加载 FlagTree/Triton-MUSA `mtgpu` 及可选 TileLang-MUSA，启动零 `triton` 泄漏）+ **多形状 `MUSAGraph` 缓存**与共享私有 `MemPool`（支持 `tp.accelerator.Graph()`） |
-| **Layer 0 生态注册（`mega_ops.py`）** | 自动向 `tensorplay.ops.mega` 注册全部 **13 个核心加速原语**（`paged_attention`、`varlen_flash_attn`、`rms_norm`、`fused_rope`、`swiglu`、`grouped_mm`、`w4a16_mm`、`fp8_mm`、`fused_ce`、`fused_adamw`、`deform_conv2d`、`pinned_host_alloc`、`dequantize_nf4`），向 `tp.accelerator.Graph()` 注册 `MUSAGraph`，向 `tensorplay.nn.cache` 注册 MUSA VMM 探测钩子，并向 `tensorplay.serve.GraphRuntime` 注册 `"musa"` 自动后端 |
+| **编译栈与整图捕获** | 统一两阶段 `backend="musa"`：阶段一原生 `.mu` 逐元素链融合（`pointwise_fusion.py`）+ GEMM 残差 `addmm` 融合 + **Stax Gen-3**（可插拔 `MusaTileProvider`、面向 `mp_22`/`mp_31` 的 prefill 与 batched decode 解析 tile 选择器、懒加载 Triton-MUSA/TileLang-MUSA，启动零 `triton` 泄漏）+ 阶段二 **多形状 `MUSAGraph` 缓存**与共享私有 `MemPool`（支持 `tp.accelerator.Graph()`） |
+| **Layer 0 生态注册（`mega_ops.py`）** | 自动向 `tensorplay.ops.mega` 注册全部 **13 个核心加速原语**（`paged_attention`、`varlen_flash_attn`、`rms_norm`、`fused_rope`、`swiglu`、`grouped_mm`、`w4a16_mm`、`fp8_mm`、`fused_ce`、`fused_adamw`、`deform_conv2d`、`pinned_host_alloc`、`dequantize_nf4`，底层由 **526 个原生算子 / 116 个 `.mu` 内核**驱动），向 `tp.accelerator.Graph()` 注册 `MUSAGraph`，向 `tensorplay.nn.cache` 注册 MUSA VMM 探测钩子，懒注册 `MusaTileProvider`，并向 `tensorplay.serve` 注册 `"musa"` 自动后端（支持 `GraphRuntime`、`GraphEnsemble`、`GpuVisionPreprocessor`） |
 | **显存与分布式** | `CachingAllocator` + MUSA VMM `expandable_segments` + 引用计数图 `MemPool` + MTLink P2P 直传 + 独立高优通信流与事件池异步 `MCCL` |
-| **Mega 全栈直连** | 通过 `tp.ops.mega` / `tp.accelerator` / `tp.serve` 无缝支撑 `megaTrain`、`megaInfer` 与 `megaRL`，Layer 1 零厂商分支 |
+| **Mega 全栈直连** | 通过 `tp.ops.mega` / `tp.accelerator` / `tp.serve` 无缝支撑 `MegaInfer`、`megaTrain` 与 `megaRL`，Layer 1 零厂商分支 |
 
 ## 支持的硬件架构
 
@@ -66,13 +66,19 @@ print(y.item())
 ### 快速 CMake 预设
 
 ```bash
-# 1. 实机快速增量构建（单架构裁剪 + -O1 + ccache + 高速链接器）
-cmake --preset musa-dev-mp31 && cmake --build --preset musa-dev-mp31   # MTT S5000 (mp_31)
-cmake --preset musa-dev-mp22 && cmake --build --preset musa-dev-mp22   # MTT S4000 (mp_22)
+# 1. 极致性能单架构构建（宿主 C++ 与 .mu 均开启 -O3 -DNDEBUG，加载时优先选用）
+cmake --preset musa-perf-mp31 && cmake --build --preset musa-perf-mp31   # MTT S5000 (mp_31)
+cmake --preset musa-perf-mp22 && cmake --build --preset musa-perf-mp22   # MTT S4000 (mp_22)
 
-# 2. 多架构压缩发布包（mp_22;mp_31 + --offload-compress + Unity Build）
+# 2. 快速开发增量构建（宿主 -O1、设备 .mu -O3 + ccache + mcc_obj + mold）
+cmake --preset musa-dev-mp31 && cmake --build --preset musa-dev-mp31     # MTT S5000
+cmake --preset musa-dev-mp22 && cmake --build --preset musa-dev-mp22     # MTT S4000
+
+# 3. 多架构发布包（mp_22;mp_31，支持时启用 --offload-compress）
 cmake --preset musa-release && cmake --build --preset musa-release
 ```
+
+MUSA SDK 5.2.0 实测构建加速（`ccache` 32/32 + `mcc_obj` 14/14 + `mold`）：热空编 **`0.294s`**、3 文件 `.cpp` 增量重链 **`6.99s`**、热缓存全量重建 **`4.386s`**（较冷编加速 **`135.7×`**）、46 个目标文件 **`0` 冻结依赖**。
 
 ### Python 可编辑安装与构建 Wheel
 
@@ -146,6 +152,26 @@ tp.backends.musa.enable_flash_sdp(True)
      ```bash
      python benchmarks/bench_musa_vs_torch_musa.py --iters 30 --md results.md --json results.json
      ```
+
+## 物理芯片实测性能（MTT S4000 `mp_22`，MUSA SDK 5.2.0）
+
+在物理 **摩尔线程 MTT S4000（`mp_22`，48 GiB 显存，MUSA SDK 5.2.0，`musa-perf-mp22` `-O3 -DNDEBUG`）** 上实测验证：
+- **硬件验收测试集（`tests/hardware/`）**：**462/462 全部通过**（0 失败，0 跳过）。
+- **Layer 0 实机封存（`bench_mega_ops_bringup.py --device musa --dtype bf16 --seal-lock`）**：**9/9 通过**、**`0` 次主机回退**、`geo_mean_ms = 0.319 ms`，`evidence.lock.json` 密码学摘要验签通过（`f174e08bd430c711574e3927030817dfcf020cdddd245c63bf83dfc1c6481c43`）。
+- **端到端对标 `torch_musa 2.11.0.post1+b431668`（`bench_musa_vs_torch_musa.py`）**：**35/35 配对用例，0 错误，`0` 次主机回退，几何平均加速 `1.015×`**：
+
+| 类别 | 用例 | `torch_musa` (ms) | `tensorplay-musa` (ms) | 加速比 |
+| :--- | :--- | ---: | ---: | ---: |
+| Eager 派发 | `1000x add 16x16 fp32 (ms/1000)` | 9.6921 | **6.8795** | **1.41×** |
+| LLM 核心算子 | `rope B2 H32 S2048 D128 bf16` | 0.6045 | **0.1222** | **4.95×** |
+| LLM 核心算子 | `swiglu 4096x11008 bf16` | 1.0542 | **0.4004** | **2.63×** |
+| 编译器融合 | `compile chain50 256x256 bf16` | 0.1442 | **0.0349** | **4.13×** |
+| 编译器融合 | `compile mlp block 256x1024 bf16` | 0.2282 | **0.1193** | **1.91×** |
+| 逐元素算子 | `add` / `relu` / `gelu` `4096^2 bf16` | 0.1536 / 0.1068 / 0.1203 | **0.1550 / 0.1082 / 0.1211** | **0.99×** |
+| FlashAttention | `sdpa gqa fwd B4 Hq32 Hkv8 S1024 bf16` | 0.9972 | **0.9931** | **1.00×** |
+| FlashAttention | `sdpa fwd+bwd B4 H32 S1024 D128 bf16` | 4.1642 | **4.1656** | **1.00×** |
+| 矩阵乘 | `mm 4096x4096 bf16` / `fp32 (strict)` | 1.8687 / 9.1505 | **1.8851 / 9.1490** | **0.99× / 1.00×** |
+| 显存传输 | `h2d pinned 64MiB` | 1.2246 | **1.2238** | **1.00×** |
 
 ## 上游 `tensorplay-main` 已知联动事项
 

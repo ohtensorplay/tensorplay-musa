@@ -50,10 +50,10 @@ monkey-patching:
 | **Runtime & Dispatch** | Thin StableABI v1.0 C++ plugin (zero core patches), wired `pinned_allocator`/`record_stream`, `RTLD_GLOBAL` raw allocator ABI (`tp_musa_raw_alloc`/`delete`), and built-in **host-fallback auditor** (`count_host_fallbacks`, `forbid_host_fallbacks`) |
 | **Build & Dev Velocity ("磨刀")** | CMake + Ninja + `ccache` (host & `mcc` with content-hash fallback) + fast linker (`mold`/`lld`/`gold`) + Clang lazy PCH + split TUs + arch pruning (`TP_MUSA_ARCH_LIST`) + `--offload-compress` + deterministic content-hash `musify` + zero-frozen-depfile auditing |
 | **Arch-Aware Kernels (`mp_22` vs `mp_31`)** | First-class runtime & compile-time arch traits: `mp_22` (S4000, `warp_size=128`) vs `mp_31`/`mp_32` (S5000/PH1, `warp_size=32`, TME, SQMMA, native FP8) + 64-bit indexing guards (`>2^31` safe) + dynamic `load_custom_ops` plugin path |
-| **Compiler & Graphs** | Unified two-stage `backend="musa"`: **Stax Gen-3** (lazy FlagTree/Triton-MUSA `mtgpu` + optional TileLang-MUSA, zero eager `triton` imports) + **multi-shape `MUSAGraph` cache** with shared private `MemPool` (`tp.accelerator.Graph()`) |
-| **Layer 0 Mega & Serve (`mega_ops.py`)** | Automatically registers all **13 canonical `tensorplay.ops.mega` primitives** (`paged_attention`, `varlen_flash_attn`, `rms_norm`, `fused_rope`, `swiglu`, `grouped_mm`, `w4a16_mm`, `fp8_mm`, `fused_ce`, `fused_adamw`, `deform_conv2d`, `pinned_host_alloc`, `dequantize_nf4`), `MUSAGraph` into `tp.accelerator.Graph()`, MUSA VMM probe into `tensorplay.nn.cache`, and `"musa"` into `tensorplay.serve.GraphRuntime` (`backend="auto"`) |
+| **Compiler & Graphs** | Unified two-stage `backend="musa"`: Stage-1 native `.mu` pointwise chain fusion (`pointwise_fusion.py`) + GEMM-residual `addmm` fusion + **Stax Gen-3** (`MusaTileProvider`, arch-aware `mp_22`/`mp_31` analytical tile selector, lazy Triton-MUSA/TileLang-MUSA, zero eager `triton` imports) + Stage-2 **multi-shape `MUSAGraph` cache** with shared private `MemPool` (`tp.accelerator.Graph()`) |
+| **Layer 0 Mega & Serve (`mega_ops.py`)** | Automatically registers all **13 canonical `tensorplay.ops.mega` primitives** (`paged_attention`, `varlen_flash_attn`, `rms_norm`, `fused_rope`, `swiglu`, `grouped_mm`, `w4a16_mm`, `fp8_mm`, `fused_ce`, `fused_adamw`, `deform_conv2d`, `pinned_host_alloc`, `dequantize_nf4` — backed by **526 native ops / 116 `.mu` kernels**), `MUSAGraph` into `tp.accelerator.Graph()`, MUSA VMM probe into `tensorplay.nn.cache`, `MusaTileProvider` lazily into Stax, and `"musa"` into `tensorplay.serve` (`GraphRuntime`, `GraphEnsemble`, `GpuVisionPreprocessor`) |
 | **Memory & Distributed** | CachingAllocator + MUSA VMM `expandable_segments` + refcounted graph `MemPool` + direct MTLink P2P + dedicated high-priority stream & pooled-event async `MCCL` |
-| **Mega Ecosystem** | Seamless `tp.ops.mega` / `tp.accelerator` / `tp.serve` integration across `megaTrain`, `megaInfer`, and `megaRL` with zero vendor branches in Layer 1 |
+| **Mega Ecosystem** | Seamless `tp.ops.mega` / `tp.accelerator` / `tp.serve` integration across `MegaInfer`, `megaTrain`, and `megaRL` with zero vendor branches in Layer 1 |
 
 ## Supported Hardware Architectures
 
@@ -82,13 +82,20 @@ Query live hardware capabilities at runtime via `tp.musa.get_arch_capabilities(0
 ### Fast CMake Presets
 
 ```bash
-# 1. Real MUSA hardware fast incremental dev builds (single arch, -O1, ccache + fast linker)
-cmake --preset musa-dev-mp31 && cmake --build --preset musa-dev-mp31   # MTT S5000 (mp_31)
-cmake --preset musa-dev-mp22 && cmake --build --preset musa-dev-mp22   # MTT S4000 (mp_22)
+# 1. Peak-performance single-arch builds (-O3 -DNDEBUG on both host C++ and .mu, auto-loaded first)
+cmake --preset musa-perf-mp31 && cmake --build --preset musa-perf-mp31   # MTT S5000 (mp_31)
+cmake --preset musa-perf-mp22 && cmake --build --preset musa-perf-mp22   # MTT S4000 (mp_22)
 
-# 2. Multi-arch compressed release fatbin (mp_22;mp_31 + --offload-compress + unity build)
+# 2. Fast dev incremental builds (host -O1, device .mu -O3, ccache + mcc_obj + mold)
+cmake --preset musa-dev-mp31 && cmake --build --preset musa-dev-mp31     # MTT S5000
+cmake --preset musa-dev-mp22 && cmake --build --preset musa-dev-mp22     # MTT S4000
+
+# 3. Multi-arch release fatbin (mp_22;mp_31 + --offload-compress when supported)
 cmake --preset musa-release && cmake --build --preset musa-release
 ```
+
+Measured build acceleration on MUSA SDK 5.2.0 (`ccache` 32/32 + `mcc_obj` 14/14 + `mold`):
+warm no-op **`0.294s`**, 3-`.cpp` incremental **`6.99s`**, warm-cache clean rebuild **`4.386s`** (**`135.7×`** vs cold), **`0 frozen`** depfiles across 46 objects.
 
 ### Python Editable / Wheel Install
 
@@ -204,6 +211,26 @@ work.wait()  # stream_wait_event only — zero device-wide sync
      ```bash
      python benchmarks/bench_musa_vs_torch_musa.py --iters 30 --md results.md --json results.json
      ```
+
+## Measured Silicon Performance (MTT S4000 `mp_22`, MUSA SDK 5.2.0)
+
+Verified on physical **Moore Threads MTT S4000 (`mp_22`, 48 GiB VRAM, MUSA SDK 5.2.0, `musa-perf-mp22` `-O3 -DNDEBUG`)**:
+- **Hardware suite (`tests/hardware/`)**: **462/462 passed** (0 failures, 0 skipped).
+- **Layer 0 `bench_mega_ops_bringup.py --device musa --dtype bf16 --seal-lock`**: **9/9 passed**, **`0` host fallbacks**, `geo_mean_ms = 0.319 ms`, sealed `evidence.lock.json` verified (`digest = f174e08bd430c711574e3927030817dfcf020cdddd245c63bf83dfc1c6481c43`).
+- **Head-to-head `bench_musa_vs_torch_musa.py` vs `torch_musa 2.11.0.post1+b431668`**: **35/35 paired workloads, 0 errors, `0` host fallbacks, `1.015×` geomean speedup**:
+
+| Category | Workload | `torch_musa` (ms) | `tensorplay-musa` (ms) | Speedup |
+| :--- | :--- | ---: | ---: | ---: |
+| Eager Dispatch | `1000x add 16x16 fp32 (ms/1000)` | 9.6921 | **6.8795** | **1.41×** |
+| LLM Kernels | `rope B2 H32 S2048 D128 bf16` | 0.6045 | **0.1222** | **4.95×** |
+| LLM Kernels | `swiglu 4096x11008 bf16` | 1.0542 | **0.4004** | **2.63×** |
+| Compiler | `compile chain50 256x256 bf16` | 0.1442 | **0.0349** | **4.13×** |
+| Compiler | `compile mlp block 256x1024 bf16` | 0.2282 | **0.1193** | **1.91×** |
+| Elementwise | `add` / `relu` / `gelu` `4096^2 bf16` | 0.1536 / 0.1068 / 0.1203 | **0.1550 / 0.1082 / 0.1211** | **0.99×** |
+| FlashAttention | `sdpa gqa fwd B4 Hq32 Hkv8 S1024 bf16` | 0.9972 | **0.9931** | **1.00×** |
+| FlashAttention | `sdpa fwd+bwd B4 H32 S1024 D128 bf16` | 4.1642 | **4.1656** | **1.00×** |
+| Matmul | `mm 4096x4096 bf16` / `fp32 (strict)` | 1.8687 / 9.1505 | **1.8851 / 9.1490** | **0.99× / 1.00×** |
+| Memory | `h2d pinned 64MiB` | 1.2246 | **1.2238** | **1.00×** |
 
 ## Known Upstream `tensorplay-main` Integration Notes
 

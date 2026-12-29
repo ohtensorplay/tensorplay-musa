@@ -15,19 +15,27 @@
 
 | Preset | Purpose | Archs | Key Flags |
 | :--- | :--- | :--- | :--- |
-| `musa-dev-mp31` | Fast MTT S5000 dev loop | `mp_31` | Single arch, `-O1`, `ccache` |
-| `musa-dev-mp22` | Fast MTT S4000 dev loop | `mp_22` | Single arch, `-O1`, `ccache` |
-| `musa-release` | Production multi-arch fatbin | `mp_22;mp_31` | `-O3`, `--offload-compress`, Unity |
+| `musa-perf-mp31` | Peak-perf MTT S5000 build | `mp_31` | Single arch, `-O3 -DNDEBUG` (host + `.mu`), `ccache`/`mcc_obj` |
+| `musa-perf-mp22` | Peak-perf MTT S4000 build | `mp_22` | Single arch, `-O3 -DNDEBUG` (host + `.mu`), `ccache`/`mcc_obj` |
+| `musa-dev-mp31` | Fast MTT S5000 dev loop | `mp_31` | Single arch, host `-O1` / `.mu` `-O3`, `ccache`/`mcc_obj` |
+| `musa-dev-mp31-clang` | Fast MTT S5000 Clang + PCH loop | `mp_31` | `clang++`, lazy PCH, host `-O1` / `.mu` `-O3` |
+| `musa-dev-mp22` | Fast MTT S4000 dev loop | `mp_22` | Single arch, host `-O1` / `.mu` `-O3`, `ccache`/`mcc_obj` |
+| `musa-release` | Production multi-arch fatbin | `mp_22;mp_31` | `-O3 -DNDEBUG`, `--offload-compress` when supported |
 
 ```bash
-# Real MUSA hardware dev build (MTT S5000)
-cmake --preset musa-dev-mp31
-cmake --build --preset musa-dev-mp31
+# Peak-performance single-arch build (auto-loaded ahead of musa-dev-*)
+cmake --preset musa-perf-mp22 && cmake --build --preset musa-perf-mp22   # MTT S4000
+cmake --preset musa-perf-mp31 && cmake --build --preset musa-perf-mp31   # MTT S5000
 
 # Production multi-arch release build
-cmake --preset musa-release
-cmake --build --preset musa-release
+cmake --preset musa-release && cmake --build --preset musa-release
 ```
+
+Measured on MUSA SDK 5.2.0 (`mcc 5.2.0` + `g++ 11.4.0` + `mold 1.0.3` + `ccache` + `musa_obj_cache.sh`):
+- Warm no-op rebuild: **`0.294s`**
+- Warm-cache clean rebuild (`ccache` 32/32 + `mcc_obj` 14/14): **`4.386s`** (**`135.7×`** faster than cold)
+- 3-`.cpp` incremental + `mold` relink: **`6.99s`**
+- `tools/check_depfiles.py`: **`0 frozen (0-dep), 46 learned, 0 stale`**
 
 ## Python Installation
 
@@ -57,7 +65,7 @@ pip wheel --no-build-isolation --no-deps .
 
 - `python tools/musify/musify.py --input-root <src> --output-dir <dst> --incremental`: content-hash
   incremental CUDA-to-MUSA source staging (`--check-determinism` verifies byte-identical output) that never dirties unchanged mtimes.
-- `python tools/check_depfiles.py build/<preset>`: verifies 0 frozen Ninja objects.
+- `python3 tools/check_depfiles.py --build-dir build/<preset>`: verifies 0 frozen Ninja objects.
 - `python tools/check_symbol_contract.py`: verifies C ABI exports against Python
   `ctypes` bindings and `MusaKernels.h`.
 - `python tools/bench_build.py`: measures cold, warm no-op, 1-file edit, and

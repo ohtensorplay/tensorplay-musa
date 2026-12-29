@@ -1,56 +1,71 @@
 # Contributing to tensorplay-musa
 
-Thanks for helping!  This backend is small and deliberately follows the patterns
-of the TensorPlay out-of-tree device slot.  Please keep changes in the same
-style so the whole file stays readable in one pass.
+Thanks for helping! This backend fills TensorPlay's out-of-tree `PrivateUse1` /
+StableABI v1.0 device slot for Moore Threads MUSA datacenter GPUs
+(`mp_22` S4000 and `mp_31`/`mp_32` S5000+).
 
-## Development setup
+## Development Setup
 
-You need a machine with:
-
-- a Moore Threads MUSA card and the **MUSA SDK** (`/usr/local/musa`);
-- TensorPlay installed (`pip install tensorplay`) or a checkout on `PYTHONPATH`;
-- Python 3.11+ and `pytest`.
+### Offline Static & Contract Checks (No GPU Required)
 
 ```bash
-pip install -e .
-pytest tests
+pip install -e ".[dev]"
+ruff check .
+python3 tools/check_symbol_contract.py
+pytest -v tests/offline
 ```
 
-The tests compare every kernel against the same computation on the host and
-skip cleanly when the SDK or device is absent.
+### Physical MUSA Hardware Builds (`CMakePresets.json`)
 
-## Adding or changing a kernel
+Requires TensorPlay (`>= 1.5.0a0`), MUSA SDK (`>= 5.2` under `MUSA_HOME`,
+default `/usr/local/musa`), `mcc`, CMake (`>= 3.23`), Ninja, and a C++20
+compiler (`g++` or `clang++`). Recommended accelerators: `ccache` and `mold`
+(or `lld`/`gold`).
 
-- Host wiring lives in `tensorplay_musa/csrc/*.cpp`, grouped by area
-  (`CopyKernels`, `ElementwiseKernels`, `ReduceKernels`, `BlasKernels`,
-  `ConvKernels`, `PoolKernels`, `NormKernels`, `IndexKernels`); device code
-  lives in `tensorplay_musa/kernels/*.mu`.
-- Cast a kernel to its exact signature from
-  `tensorplay/ops/KernelSignatures.h` (`sig::add__Tensor`, ...) so a mismatch is
-  a compile error, not undefined behaviour.
-- Follow the host kernels' conventions exactly (statistics shapes and dtypes,
-  mask dtypes, which total a reduction reports) so a forward on the device pairs
-  with a backward on either side.
-- If the device kernel does not cover an input (shape, dtype, stride), fall back
-  to the host path instead of guessing.
-- Add a case to `tests/test_musa.py` that checks the device result against the
-  host.
-- Keep comments neutral: describe this project's semantics, not the reference
-  implementation.
+```bash
+source tools/musa_env.sh
+cmake --preset musa-perf-mp22 && cmake --build --preset musa-perf-mp22   # MTT S4000 (-O3 -DNDEBUG)
+# or: cmake --preset musa-perf-mp31 && cmake --build --preset musa-perf-mp31   # MTT S5000 (-O3 -DNDEBUG)
+# fast host-O1 dev loop: cmake --preset musa-dev-mp22 / musa-dev-mp31
 
-## Commit messages
+python3 tools/check_depfiles.py --build-dir build/musa-perf-mp22
+pytest -q tests/hardware/
+```
 
-Use [Conventional Commits](https://www.conventionalcommits.org/): `type: subject`
-with `fix(scope)` / `feat(scope)` carrying a scope (`kernels`, `autograd`,
-`compiler`, `cuda`, `build`, `docs`, `frontend`, `distributed`).  Keep the
-subject under 100 characters.
+## Adding or Changing a Kernel
 
-## Reporting issues
+- Host wiring lives in `tensorplay_musa/csrc/*.cpp` (32 split translation units:
+  `CopyKernels`, `ElementwiseUnaryKernels`, `ElementwiseBinaryKernels`,
+  `ReduceKernels`, `BlasKernels`, `ConvKernels`, `ConvBackwardKernels`,
+  `PoolKernels`, `NormKernels`, `IndexKernels`, `LlmKernels`,
+  `NnActivationKernels`, `NnLossKernels`, `OptimizerKernels`, etc.).
+- Device code lives in `tensorplay_musa/kernels/*.mu` (14 `.mu` files +
+  `device.h`), with every `extern "C" tp_musa_*` launcher declared in
+  `tensorplay_musa/csrc/MusaKernels.h`.
+- Cast every registered kernel to its exact signature from
+  `tensorplay/ops/KernelSignatures.h` (`sig::add__Tensor`, ...) so a signature
+  mismatch fails at compile time.
+- Keep `python3 tools/check_symbol_contract.py` green whenever adding or
+  changing C exports or `.mu` launchers, and verify zero host fallbacks with
+  `tensorplay_musa.forbid_host_fallbacks()`.
+- Add hardware correctness tests under `tests/hardware/` and pure-Python
+  contract/unit tests under `tests/offline/`.
+- Keep code, docstrings, and comments focused cleanly on TensorPlay and MUSA
+  semantics.
+
+## Commit Messages
+
+Use [Conventional Commits](https://www.conventionalcommits.org/):
+`type(scope): subject` (scopes: `kernels`, `compiler`, `runtime`, `build`,
+`distributed`, `test`, `benchmarks`, `docs`), keeping subjects under 100
+characters.
+
+## Reporting Issues
 
 Include:
 
-- the MUSA card and SDK version (`/usr/local/musa/version.txt`);
+- the MUSA card model and SDK version (`mthreads-gmi` and `/usr/local/musa/version.txt`);
 - the TensorPlay and `tensorplay-musa` versions;
 - a minimal reproducer;
-- the output of `tp.musa.memory_stats()` if the problem is memory related.
+- `tp.musa.memory_stats()` output for memory issues or
+  `tensorplay_musa.get_host_fallback_report()` for fallback issues.

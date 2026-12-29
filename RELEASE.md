@@ -17,10 +17,13 @@ Before tagging a release, verify both static and hardware gates:
    ```
 2. **Hardware Gate (on MTT S4000 `mp_22` / S5000 `mp_31`)**:
    ```bash
+   cmake --preset musa-perf-mp22 && cmake --build --preset musa-perf-mp22
+   python3 tools/check_depfiles.py --build-dir build/musa-perf-mp22
    cmake --preset musa-release && cmake --build --preset musa-release
-   python tools/check_depfiles.py build/musa-release
+   python3 tools/check_depfiles.py --build-dir build/musa-release
    pytest -m musa_hw tests/hardware
-   python benchmarks/bench_musa_vs_torch_musa.py --iters 30 --md results.md
+   python3 benchmarks/bench_mega_ops_bringup.py --device musa --dtype bf16 --warmup 10 --iters 50 --output-dir runs/bringup --seal-lock
+   python3 benchmarks/bench_musa_vs_torch_musa.py --iters 30 --md results.md
    ```
 
 ## 2. Decide & Update the Version

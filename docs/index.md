@@ -23,21 +23,24 @@ print(y.item())
   raw allocator ABI, and built-in **zero-host-fallback auditing**
   (`count_host_fallbacks`, `forbid_host_fallbacks`).
 - **Layer 0 ecosystem registration (`tensorplay_musa.mega_ops`)**: binds all
-  13 canonical `tensorplay.ops.mega` primitives (`muDNN`/`muBLASLt`/native
-  `.mu` kernels), `MUSAGraph` (`tp.accelerator.Graph`), MUSA VMM probe
-  (`tensorplay.nn.cache`), and `tensorplay.serve.GraphRuntime` `"musa"`
-  auto-backend.
+  13 canonical `tensorplay.ops.mega` primitives (backed by 526 registered ops /
+  116 `.mu` kernels across `muDNN`, `muBLASLt`, and native MUSA C++),
+  `MUSAGraph` (`tp.accelerator.Graph`), MUSA VMM probe (`tensorplay.nn.cache`),
+  lazy `MusaTileProvider`, and `tensorplay.serve` (`GraphRuntime`,
+  `GraphEnsemble`, `GpuVisionPreprocessor`) `"musa"` auto-backend.
 - **Arch-aware datacenter kernels**: explicit `mp_22` (`warp_size=128`) vs
   `mp_31`/`mp_32` (`warp_size=32`, TME, SQMMA, native FP8) dispatch across
   `muBLASLt`, `muDNN`, `muFFT`, `muSOLVER`, `muSPARSE`, and native `.mu` kernels.
-- **Two-stage hybrid compiler (`backend="musa"`)**: Stax Gen-3 (lazy
-  FlagTree/Triton-MUSA `mtgpu` + optional TileLang-MUSA, zero eager `triton`
-  imports) paired with a multi-shape `MUSAGraph` cache sharing a private
-  `MemPool`.
-- **CMake + Ninja + `ccache` Build Acceleration ("磨刀")**: fast split-TU
-  incremental builds (`musa-dev-mp31`, `musa-dev-mp22`, `musa-release`),
-  deterministic content-hash `musify` staging, zero-frozen-depfile auditing,
-  and fast static/contract CI checks.
+- **Two-stage hybrid compiler (`backend="musa"`)**: Stage-1 native `.mu`
+  pointwise fusion (`compiler/pointwise_fusion.py`) + GEMM-residual `addmm`
+  fusion + Stax Gen-3 (`MusaTileProvider` + lazy Triton-MUSA/TileLang-MUSA, zero
+  eager `triton` imports) paired with a multi-shape `MUSAGraph` cache sharing a
+  private `MemPool`.
+- **CMake + Ninja + `ccache` + `mcc_obj` Build Acceleration ("磨刀")**: fast
+  split-TU incremental builds (`musa-perf-mp22`/`mp31`, `musa-dev-mp22`/`mp31`,
+  `musa-release` — measured `0.294s` warm no-op and `4.386s` / `135.7×`
+  warm-cache rebuild on MTT S4000), deterministic content-hash `musify` staging,
+  zero-frozen-depfile auditing, and fast static/contract CI checks.
 
 ## Where to Go Next
 
