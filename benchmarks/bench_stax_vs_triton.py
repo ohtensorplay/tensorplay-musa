@@ -1,9 +1,9 @@
-"""Benchmark TensorPlay MUSA STAX vs PyTorch torch_musa + Inductor/triton_musa on MTT S4000.
+"""Benchmark TensorPlay MUSA STAX vs reference torch_musa + Inductor/triton_musa on MTT S4000.
 
 Run with:
   # TensorPlay (Eager / STAX / STAX+MUSAGraphs):
   TP_MUSA_ARCH=mp_22 PYTHONPATH=. /workspace/tpenv/bin/python benchmarks/bench_stax_vs_triton.py --framework tensorplay
-  # PyTorch torch_musa (Eager / torch.compile Inductor+triton_musa):
+  # Reference torch_musa (Eager / torch.compile Inductor+triton_musa):
   python3 benchmarks/bench_stax_vs_triton.py --framework torch
 """
 

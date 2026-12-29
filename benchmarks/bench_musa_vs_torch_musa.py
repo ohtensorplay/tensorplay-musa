@@ -99,6 +99,15 @@ class _Framework:
         except Exception:
             return (0, 0)
 
+    def set_allow_tf32(self, enabled: bool) -> None:
+        if self.side == "torch":
+            if hasattr(self.m.backends, "musa") and hasattr(self.m.backends.musa, "matmul"):
+                self.m.backends.musa.matmul.allow_tf32 = bool(enabled)
+            if hasattr(self.m.backends, "mudnn"):
+                self.m.backends.mudnn.allow_tf32 = bool(enabled)
+        else:
+            self.musa.set_allow_tf32(bool(enabled))
+
 
 def _measure_ms(
     sync: Callable[[], None],
@@ -167,8 +176,8 @@ def _case_specs(fx: _Framework | None) -> list[CaseSpec]:
         for op_name in ("relu", "gelu", "silu"):
             specs.append(("Elementwise", f"{op_name} 4096^2 {dt}", _make_unary(op_name), {}))
 
-    # 3. Matmul (fp16 / bf16 / fp32) + BMM + 3D linear + FP8 _scaled_mm
-    for dt in ("fp16", "bf16", "fp32"):
+    # 3. Matmul (fp16 / bf16 / fp32 strict & tf32) + BMM + 3D linear + FP8 _scaled_mm
+    for dt in ("fp16", "bf16"):
         for n in (1024, 4096):
             def _make_mm(sz: int = n, d: str = dt):
                 def setup(f: _Framework):
@@ -179,6 +188,19 @@ def _case_specs(fx: _Framework | None) -> list[CaseSpec]:
 
             kw = {"warmup": 20, "iters": 100} if n <= 1024 else {}
             specs.append(("Matmul", f"mm {n}x{n} {dt}", _make_mm(), kw))
+
+    for tf32_flag, tag in ((False, "strict"), (True, "tf32")):
+        for n in (1024, 4096):
+            def _make_fp32_mm(sz: int = n, use_tf32: bool = tf32_flag):
+                def setup(f: _Framework):
+                    f.set_allow_tf32(use_tf32)
+                    a, b = f.randn(sz, sz, dtype="fp32"), f.randn(sz, sz, dtype="fp32")
+                    return lambda: f.m.mm(a, b)
+
+                return setup
+
+            kw = {"warmup": 20, "iters": 100} if n <= 1024 else {}
+            specs.append(("Matmul", f"mm {n}x{n} fp32 ({tag})", _make_fp32_mm(), kw))
 
     def setup_bmm(f: _Framework):
         a = f.randn(32, 512, 64, dtype="bf16")
@@ -328,7 +350,15 @@ def _case_specs(fx: _Framework | None) -> list[CaseSpec]:
     # 6. Fused AdamW (4M fp32)
     def setup_fused_adamw(f: _Framework):
         p = f.randn(4 * 1024 * 1024, dtype="fp32").requires_grad_(True)
-        opt = f.optim.AdamW([p], lr=1e-3, fused=True)
+        if f.side == "torch":
+            try:
+                from torch_musa.optim import FusedAdamW
+
+                opt = FusedAdamW([p], lr=1e-3)
+            except Exception:
+                opt = f.optim.AdamW([p], lr=1e-3, fused=True)
+        else:
+            opt = f.optim.AdamW([p], lr=1e-3, fused=True)
         g = f.randn(4 * 1024 * 1024, dtype="fp32")
 
         def run():
@@ -759,7 +789,7 @@ def main() -> int:
     parser.add_argument(
         "--torch-python",
         default=sys.executable,
-        help="Python executable for PyTorch + torch_musa side (default: current python)",
+        help="Python executable for the reference torch_musa side (default: current python)",
     )
     parser.add_argument("--json", dest="json_out", help="Write full JSON results to path")
     parser.add_argument("--md", dest="md_out", help="Write Markdown table to path")

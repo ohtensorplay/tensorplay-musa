@@ -319,16 +319,28 @@ def main(argv: list[str] | None = None) -> int:
         (args.output_dir / "results.json").write_text(
             json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
-        payload["observability"] = _record_observability(
-            output_dir=args.output_dir,
-            device=args.device,
-            device_name=device_name,
-            arch_name=arch_name,
-            dtype_name=args.dtype,
-            results=results,
-            fallback_total=int(fallback_report.get("total", 0)),
-            seal_lock=args.seal_lock,
-        )
+        try:
+            payload["observability"] = _record_observability(
+                output_dir=args.output_dir,
+                device=args.device,
+                device_name=device_name,
+                arch_name=arch_name,
+                dtype_name=args.dtype,
+                results=results,
+                fallback_total=int(fallback_report.get("total", 0)),
+                seal_lock=args.seal_lock,
+            )
+        except ModuleNotFoundError as exc:
+            if exc.name and exc.name.startswith("tp_observability"):
+                if args.seal_lock:
+                    raise RuntimeError(
+                        "--seal-lock requires tensorplay-observability (tp_observability)"
+                    ) from exc
+                payload["observability"] = {
+                    "skipped": "tp_observability not installed"
+                }
+            else:
+                raise
 
     print(json.dumps(payload, indent=2, sort_keys=True))
     return 0

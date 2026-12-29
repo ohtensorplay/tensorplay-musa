@@ -131,3 +131,71 @@ def test_live_target_spec_arch_profiles():
 
     live = resolve_live_target_spec()
     assert live is not None
+
+
+def test_musa_analytical_tile_selector_mp22_vs_mp31():
+    from tensorplay_musa.compiler import select_musa_analytical_tile_config
+    from tensorplay_musa.compiler.stax_musa import _builtin_musa_profiles
+
+    profiles = _builtin_musa_profiles()
+    p22 = profiles["mthreads-mp22"]
+    p31 = profiles["mthreads-mp31"]
+
+    # MTT S4000 (mp_22, warp_size=128, 96 KiB SMEM): caps num_warps <= 4, num_stages <= 2
+    spec_s4000 = types.SimpleNamespace(
+        target=p22, op_name="bf16_gemm", m=1024, n=4096, k=4096, dtype="bfloat16"
+    )
+    cfg_s4000 = select_musa_analytical_tile_config(spec_s4000)
+    assert cfg_s4000.source == "musa_analytical"
+    assert cfg_s4000.num_warps <= 4
+    assert cfg_s4000.num_stages <= 2
+
+    # MTT S5000 (mp_31, warp_size=32, 228 KiB SMEM): wide 64x128x64 prefill & 32x64x32 decode
+    spec_prefill = types.SimpleNamespace(
+        target=p31, op_name="bf16_gemm", m=1024, n=4096, k=4096, dtype="bfloat16"
+    )
+    cfg_prefill = select_musa_analytical_tile_config(spec_prefill)
+    assert (cfg_prefill.block_m, cfg_prefill.block_n, cfg_prefill.block_k) == (64, 128, 64)
+    assert cfg_prefill.num_warps == 8
+    assert cfg_prefill.num_stages == 3
+
+    spec_decode = types.SimpleNamespace(
+        target=p31, op_name="bf16_gemm", m=16, n=4096, k=4096, dtype="bfloat16"
+    )
+    cfg_decode = select_musa_analytical_tile_config(spec_decode)
+    assert (cfg_decode.block_m, cfg_decode.block_n, cfg_decode.block_k) == (32, 64, 32)
+
+
+def test_musa_tile_provider_gating_and_registration():
+    from tensorplay_musa.compiler import (
+        MusaTileProvider,
+        register_musa_tile_provider,
+        unregister_musa_tile_provider,
+    )
+    from tensorplay_musa.compiler.stax_musa import _builtin_musa_profiles
+
+    profiles = _builtin_musa_profiles()
+    provider = MusaTileProvider()
+    assert provider.name == "musa"
+    assert provider.priority == 55
+    assert provider.supported_ops == ("swiglu_gemm", "bf16_gemm", "silu_and_mul", "fp8_gemm")
+
+    # Non-MUSA device rejected
+    assert not provider.is_available(
+        types.SimpleNamespace(device_type="cpu", op_name="bf16_gemm", target=profiles["mthreads-mp31"])
+    )
+    # FP8 gated off on mp_22 (S4000), enabled on mp_31 (S5000)
+    assert not provider.is_available(
+        types.SimpleNamespace(device_type="musa", op_name="fp8_gemm", target=profiles["mthreads-mp22"])
+    )
+    assert provider.is_available(
+        types.SimpleNamespace(device_type="musa", op_name="fp8_gemm", target=profiles["mthreads-mp31"])
+    )
+    assert provider.is_available(
+        types.SimpleNamespace(device_type="musa", op_name="swiglu_gemm", target=profiles["mthreads-mp22"])
+    )
+
+    try:
+        register_musa_tile_provider()
+    finally:
+        unregister_musa_tile_provider()

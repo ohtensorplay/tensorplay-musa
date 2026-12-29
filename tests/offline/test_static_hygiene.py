@@ -83,7 +83,7 @@ def test_zero_eager_torch_or_triton_import():
 
 
 def test_check_symbol_contract_script():
-    """Run ``tools/check_symbol_contract.py`` to verify C <-> Python <-> .mu parity."""
+    """Run ``tools/check_symbol_contract.py`` to verify C <-> Python <-> .mu consistency."""
     script = REPO_ROOT / "tools" / "check_symbol_contract.py"
     if not script.is_file():
         pytest.skip("tools/check_symbol_contract.py not present")

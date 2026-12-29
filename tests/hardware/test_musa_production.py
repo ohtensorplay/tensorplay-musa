@@ -799,7 +799,7 @@ def test_musa_compiler_fusion_and_graphs():
 
 
 # ---------------------------------------------------------------------------
-# 10. Parity Coverage: FP64, Special/Trig/Bitwise/Ternary, SwiGLU, Losses,
+# 10. Extended Coverage: FP64, Special/Trig/Bitwise/Ternary, SwiGLU, Losses,
 #     Stats/Norms, Random/Multinomial, Search/Vision/BLAS, Channels-Last & Eco
 # ---------------------------------------------------------------------------
 
