@@ -39,20 +39,21 @@ y = (x @ x.t()).relu().sum()
 print(y.item())
 ```
 
-## Why Next-Gen `tensorplay-musa` (Surpassing `torch_musa`)
+## Architecture Highlights
 
 `tensorplay-musa` is engineered from scratch around TensorPlay's **StableABI v1.0**
-without PyTorch core patches (`torch_patches/`), without destructive regex ATen
-porting (`cuda_porting.py`), and without `torchada`-style runtime monkey-patching:
+with zero core patches, deterministic token-aware staging, and zero runtime
+monkey-patching:
 
-| Dimension | `torch_musa` Bottleneck | Next-Gen `tensorplay-musa` Advantage |
-| :--- | :--- | :--- |
-| **Runtime & Dispatch** | Heavy PyTorch `PrivateUse1` + `torch_patches` + `torchada` glue; silent CPU fallbacks | Thin StableABI v1.0 C++ plugin (zero core patches), wired `pinned_allocator`/`record_stream`, `RTLD_GLOBAL` raw allocator ABI (`tp_musa_raw_alloc`/`delete`), and built-in **host-fallback auditor** (`count_host_fallbacks`, `forbid_host_fallbacks`) |
-| **Build & Dev Velocity ("磨刀")** | Monolithic PyTorch + ATen + `mutlass` rebuilds; fragile regex porting | CMake + Ninja + `ccache` (host & `mcc` with content-hash fallback) + fast linker (`mold`/`lld`/`gold`) + Clang lazy PCH + split TUs + arch pruning (`TP_MUSA_ARCH_LIST`) + `--offload-compress` + deterministic content-hash `musify` + zero-frozen-depfile auditing |
-| **Arch-Aware Kernels (`mp_22` vs `mp_31`)** | Fragmented across `torch_musa` + `mate` + `mutlass`; `warpSize` & FP8 fallback pitfalls | First-class runtime & compile-time arch traits: `mp_22` (S4000, `warp_size=128`) vs `mp_31`/`mp_32` (S5000/PH1, `warp_size=32`, TME, SQMMA, native FP8) + 64-bit indexing guards (`>2^31` safe) + dynamic `load_custom_ops` plugin path |
-| **Compiler & Graphs** | Slow TorchDynamo/Inductor cold starts, regalloc crashes, graph-tree reset leaks | Unified two-stage `backend="musa"`: **Stax Gen-3** (lazy FlagTree/Triton-MUSA `mtgpu` + optional TileLang-MUSA, zero eager `torch`/`triton` imports) + **multi-shape `MUSAGraph` cache** with shared private `MemPool` (`tp.accelerator.Graph()`) |
-| **Memory & Distributed** | Dynamic-shape fragmentation, VMM/IPC quirks, blocking comm syncs | CachingAllocator + MUSA VMM `expandable_segments` + refcounted graph `MemPool` + direct MTLink P2P + dedicated high-priority stream & pooled-event async `MCCL` |
-| **Mega Ecosystem** | Requires `torchada` shims and forked `MT-MegatronLM`/`vllm_musa` | Native `MUSAProvider` (`megaInfer`) and unified `tp.accelerator` / `tp.musa` parity for `megaTrain`, `megaInfer`, and `megaRL` |
+| Dimension | Next-Gen `tensorplay-musa` Design |
+| :--- | :--- |
+| **Runtime & Dispatch** | Thin StableABI v1.0 C++ plugin (zero core patches), wired `pinned_allocator`/`record_stream`, `RTLD_GLOBAL` raw allocator ABI (`tp_musa_raw_alloc`/`delete`), and built-in **host-fallback auditor** (`count_host_fallbacks`, `forbid_host_fallbacks`) |
+| **Build & Dev Velocity ("磨刀")** | CMake + Ninja + `ccache` (host & `mcc` with content-hash fallback) + fast linker (`mold`/`lld`/`gold`) + Clang lazy PCH + split TUs + arch pruning (`TP_MUSA_ARCH_LIST`) + `--offload-compress` + deterministic content-hash `musify` + zero-frozen-depfile auditing |
+| **Arch-Aware Kernels (`mp_22` vs `mp_31`)** | First-class runtime & compile-time arch traits: `mp_22` (S4000, `warp_size=128`) vs `mp_31`/`mp_32` (S5000/PH1, `warp_size=32`, TME, SQMMA, native FP8) + 64-bit indexing guards (`>2^31` safe) + dynamic `load_custom_ops` plugin path |
+| **Compiler & Graphs** | Unified two-stage `backend="musa"`: **Stax Gen-3** (lazy FlagTree/Triton-MUSA `mtgpu` + optional TileLang-MUSA, zero eager `triton` imports) + **multi-shape `MUSAGraph` cache** with shared private `MemPool` (`tp.accelerator.Graph()`) |
+| **Layer 0 Mega & Serve (`mega_ops.py`)** | Automatically registers all **13 canonical `tensorplay.ops.mega` primitives** (`paged_attention`, `varlen_flash_attn`, `rms_norm`, `fused_rope`, `swiglu`, `grouped_mm`, `w4a16_mm`, `fp8_mm`, `fused_ce`, `fused_adamw`, `deform_conv2d`, `pinned_host_alloc`, `dequantize_nf4`), `MUSAGraph` into `tp.accelerator.Graph()`, MUSA VMM probe into `tensorplay.nn.cache`, and `"musa"` into `tensorplay.serve.GraphRuntime` (`backend="auto"`) |
+| **Memory & Distributed** | CachingAllocator + MUSA VMM `expandable_segments` + refcounted graph `MemPool` + direct MTLink P2P + dedicated high-priority stream & pooled-event async `MCCL` |
+| **Mega Ecosystem** | Seamless `tp.ops.mega` / `tp.accelerator` / `tp.serve` integration across `megaTrain`, `megaInfer`, and `megaRL` with zero vendor branches in Layer 1 |
 
 ## Supported Hardware Architectures
 
@@ -118,8 +119,8 @@ pip wheel --no-build-isolation --no-deps .
 ### Two-Stage Hybrid Compiler (`backend="musa"`)
 
 `tp.compile(fn, backend="musa")` pairs **Stage 1: Stax Gen-3** (lazy
-FlagTree/Triton-MUSA `mtgpu` + optional TileLang-MUSA, zero eager `torch`/
-`triton` imports) with **Stage 2: Multi-Shape `MUSAGraph` Cache** sharing a
+FlagTree/Triton-MUSA `mtgpu` + optional TileLang-MUSA, zero eager `triton`
+imports) with **Stage 2: Multi-Shape `MUSAGraph` Cache** sharing a
 private `MemPool`:
 
 ```python
@@ -188,8 +189,9 @@ work.wait()  # stream_wait_event only — zero device-wide sync
    pytest tests/offline
    ```
    Verifies lint, C `extern "C"` ↔ Python `ctypes` ↔ `.mu` kernel contract
-   parity, `musify` determinism & token safety, packaging/entry points, compiler
-   settings/skip analysis, and zero eager `torch`/`triton` imports.
+   consistency, `musify` determinism & token safety, Layer 0 `mega_ops` /
+   `MUSAGraph` / VMM / `GraphRuntime` registrations, packaging/entry points,
+   compiler settings/skip analysis, and zero eager `triton` imports.
 2. **Hardware Build & Acceptance Gate (MUSA SDK + MTT S4000 / S5000)**:
    - Real `mcc` compilation (`cmake --preset musa-dev-mp31` / `musa-dev-mp22` /
      `musa-release`, `mcc -dlink`, `--offload-compress`,

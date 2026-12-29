@@ -18,17 +18,22 @@ print(y.item())
 
 ## Key Pillars
 
-- **Pure StableABI v1.0 runtime**: zero PyTorch `torch_patches/`, zero
-  `torchada` monkey-patching, wired `pinned_allocator` & `record_stream`,
-  `RTLD_GLOBAL` raw allocator ABI, and built-in **zero-host-fallback auditing**
+- **Pure StableABI v1.0 runtime**: zero core patches, zero runtime
+  monkey-patching, wired `pinned_allocator` & `record_stream`, `RTLD_GLOBAL`
+  raw allocator ABI, and built-in **zero-host-fallback auditing**
   (`count_host_fallbacks`, `forbid_host_fallbacks`).
+- **Layer 0 ecosystem registration (`tensorplay_musa.mega_ops`)**: binds all
+  13 canonical `tensorplay.ops.mega` primitives (`muDNN`/`muBLASLt`/native
+  `.mu` kernels), `MUSAGraph` (`tp.accelerator.Graph`), MUSA VMM probe
+  (`tensorplay.nn.cache`), and `tensorplay.serve.GraphRuntime` `"musa"`
+  auto-backend.
 - **Arch-aware datacenter kernels**: explicit `mp_22` (`warp_size=128`) vs
   `mp_31`/`mp_32` (`warp_size=32`, TME, SQMMA, native FP8) dispatch across
   `muBLASLt`, `muDNN`, `muFFT`, `muSOLVER`, `muSPARSE`, and native `.mu` kernels.
 - **Two-stage hybrid compiler (`backend="musa"`)**: Stax Gen-3 (lazy
-  FlagTree/Triton-MUSA `mtgpu` + optional TileLang-MUSA, zero eager `torch`/
-  `triton` imports) paired with a multi-shape `MUSAGraph` cache sharing a
-  private `MemPool`.
+  FlagTree/Triton-MUSA `mtgpu` + optional TileLang-MUSA, zero eager `triton`
+  imports) paired with a multi-shape `MUSAGraph` cache sharing a private
+  `MemPool`.
 - **CMake + Ninja + `ccache` Build Acceleration ("磨刀")**: fast split-TU
   incremental builds (`musa-dev-mp31`, `musa-dev-mp22`, `musa-release`),
   deterministic content-hash `musify` staging, zero-frozen-depfile auditing,
@@ -40,7 +45,7 @@ print(y.item())
   and MUSA SDK setup
 - [Capabilities](capabilities.md) — runtime, memory/VMM, compiler, kernels,
   distributed MCCL, and custom extensions
-- [Architecture & Benchmarks](architecture.md) — `torch_musa` surpass matrix,
+- [Architecture & Benchmarks](architecture.md) — structural design,
   verification tiers, and hardware acceptance gate
 
 Source, issues, and releases live at

@@ -36,20 +36,20 @@ y = (x @ x.t()).relu().sum()
 print(y.item())
 ```
 
-## 为什么选择新一代 `tensorplay-musa`（全面超越 `torch_musa`）
+## 核心架构特性
 
-`tensorplay-musa` 基于 TensorPlay **StableABI v1.0** 零包袱重构——无 PyTorch 内核补丁
-（`torch_patches/`）、无脆弱的正则 ATen 移植脚本（`cuda_porting.py`）、无 `torchada` 式
-全局运行时劫持：
+`tensorplay-musa` 基于 TensorPlay **StableABI v1.0** 零包袱构建——零主仓补丁、
+确定性词法级转换、零运行时猴子补丁：
 
-| 维度 | `torch_musa` 痛点 | 新一代 `tensorplay-musa` 架构优势 |
-| :--- | :--- | :--- |
-| **运行时与派发开销** | 重型 PyTorch `PrivateUse1` + `torch_patches` + `torchada` 适配层；隐式 CPU 回退 | 极薄 StableABI v1.0 C++ 插件（零主仓补丁），完整接入 `pinned_allocator`/`record_stream`、`RTLD_GLOBAL` 裸分配器 ABI（`tp_musa_raw_alloc`/`delete`）及内置 **主机回退审计器**（`count_host_fallbacks` / `forbid_host_fallbacks`） |
-| **构建与开发效率（磨刀）** | 单体 PyTorch + ATen + `mutlass` 重编译缓慢；脆弱的正则移植脚本 | CMake + Ninja + `ccache`（覆盖宿主 C++ 与 `mcc`）+ 高速链接器（`mold`/`lld`/`gold`）+ Clang 懒加载 PCH + 拆分编译单元 + 架构裁剪（`TP_MUSA_ARCH_LIST`）+ `--offload-compress` + 确定性内容哈希 `musify` + 零冻结依赖审计 |
-| **架构感知内核（`mp_22` vs `mp_31`）** | `torch_musa`/`mate`/`mutlass` 碎片化；`warpSize` 与 FP8 静默退化陷阱 | 一等运行时与编译期架构特征：`mp_22`（S4000，`warp_size=128`）与 `mp_31`/`mp_32`（S5000/PH1，`warp_size=32`、TME、SQMMA、原生 FP8），全链路 64-bit 索引防护（`>2^31` 安全）与动态 `load_custom_ops` 插件通道 |
-| **编译栈与整图捕获** | Inductor/Triton 冷启动慢、寄存器分配失败中止调优、图树状态泄漏 | 统一两阶段 `backend="musa"`：**Stax Gen-3**（懒加载 FlagTree/Triton-MUSA `mtgpu` 及可选 TileLang-MUSA，启动零 `torch`/`triton` 泄漏）+ **多形状 `MUSAGraph` 缓存**与共享私有 `MemPool`（支持 `tp.accelerator.Graph()`） |
-| **显存与分布式** | 动态形状显存碎片、VMM/IPC 边界问题、同步通信阻塞 | `CachingAllocator` + MUSA VMM `expandable_segments` + 引用计数图 `MemPool` + MTLink P2P 直传 + 独立高优通信流与事件池异步 `MCCL` |
-| **Mega 全栈直连** | 依赖 `torchada` 与分支版 `MT-MegatronLM`/`vllm_musa` | 原生 `MUSAProvider`（`megaInfer`）与统一 `tp.accelerator` / `tp.musa` 契约，无缝支撑 `megaTrain`、`megaInfer` 与 `megaRL` |
+| 维度 | 新一代 `tensorplay-musa` 架构设计 |
+| :--- | :--- |
+| **运行时与派发开销** | 极薄 StableABI v1.0 C++ 插件（零主仓补丁），完整接入 `pinned_allocator`/`record_stream`、`RTLD_GLOBAL` 裸分配器 ABI（`tp_musa_raw_alloc`/`delete`）及内置 **主机回退审计器**（`count_host_fallbacks` / `forbid_host_fallbacks`） |
+| **构建与开发效率（磨刀）** | CMake + Ninja + `ccache`（覆盖宿主 C++ 与 `mcc`）+ 高速链接器（`mold`/`lld`/`gold`）+ Clang 懒加载 PCH + 拆分编译单元 + 架构裁剪（`TP_MUSA_ARCH_LIST`）+ `--offload-compress` + 确定性内容哈希 `musify` + 零冻结依赖审计 |
+| **架构感知内核（`mp_22` vs `mp_31`）** | 一等运行时与编译期架构特征：`mp_22`（S4000，`warp_size=128`）与 `mp_31`/`mp_32`（S5000/PH1，`warp_size=32`、TME、SQMMA、原生 FP8），全链路 64-bit 索引防护（`>2^31` 安全）与动态 `load_custom_ops` 插件通道 |
+| **编译栈与整图捕获** | 统一两阶段 `backend="musa"`：**Stax Gen-3**（懒加载 FlagTree/Triton-MUSA `mtgpu` 及可选 TileLang-MUSA，启动零 `triton` 泄漏）+ **多形状 `MUSAGraph` 缓存**与共享私有 `MemPool`（支持 `tp.accelerator.Graph()`） |
+| **Layer 0 生态注册（`mega_ops.py`）** | 自动向 `tensorplay.ops.mega` 注册全部 **13 个核心加速原语**（`paged_attention`、`varlen_flash_attn`、`rms_norm`、`fused_rope`、`swiglu`、`grouped_mm`、`w4a16_mm`、`fp8_mm`、`fused_ce`、`fused_adamw`、`deform_conv2d`、`pinned_host_alloc`、`dequantize_nf4`），向 `tp.accelerator.Graph()` 注册 `MUSAGraph`，向 `tensorplay.nn.cache` 注册 MUSA VMM 探测钩子，并向 `tensorplay.serve.GraphRuntime` 注册 `"musa"` 自动后端 |
+| **显存与分布式** | `CachingAllocator` + MUSA VMM `expandable_segments` + 引用计数图 `MemPool` + MTLink P2P 直传 + 独立高优通信流与事件池异步 `MCCL` |
+| **Mega 全栈直连** | 通过 `tp.ops.mega` / `tp.accelerator` / `tp.serve` 无缝支撑 `megaTrain`、`megaInfer` 与 `megaRL`，Layer 1 零厂商分支 |
 
 ## 支持的硬件架构
 
@@ -137,7 +137,7 @@ tp.backends.musa.enable_flash_sdp(True)
    python tools/check_symbol_contract.py
    pytest tests/offline
    ```
-   覆盖代码规范、C/Python/`.mu` 符号契约一致性、`musify` 确定性与词法安全、入口点配置及零急切导入（禁止导入 `torch`/`triton`）。
+   覆盖代码规范、C/Python/`.mu` 符号契约一致性、`musify` 确定性与词法安全、Layer 0 `mega_ops`/`MUSAGraph`/VMM/`GraphRuntime` 注册、入口点配置及零急切 `triton` 导入。
 2. **实机硬件门禁（需真实 MUSA SDK 与 MTT S4000 / S5000）**：
    - `mcc` 实机编译（`musa-dev-mp31`/`musa-dev-mp22`/`musa-release`、`mcc -dlink`、`--offload-compress`、`tools/check_depfiles.py` 0 冻结对象与 `tools/bench_build.py`）。
    - 全量数值精度与运行时测试：`pytest -m musa_hw tests/hardware`。

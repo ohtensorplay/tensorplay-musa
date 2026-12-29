@@ -24,10 +24,21 @@
   `is_pinned`).
 - `RTLD_GLOBAL` raw C allocator (`tp_musa_raw_alloc`, `tp_musa_raw_delete`,
   `tp_musa_flush_launches`) so Triton-MUSA and custom kernels share TensorPlay's
-  caching allocator and graph `MemPool` with zero `torch` dependency.
-- Multi-instance `MUSAGraph` (aliased as `tp.musa.Graph` for
+  caching allocator and graph `MemPool` with zero external framework dependency.
+- Multi-instance `MUSAGraph` (aliased as `tp.musa.Graph` and registered into
   `tp.accelerator.Graph()`), refcounted private `MemPool`, `graph()`,
   `graph_pool_handle()`, and `make_graphed_callables()`.
+
+## Layer 0 Mega Ops, VMM & `GraphRuntime` Registration (`tensorplay_musa.mega_ops`)
+
+- Registers all **13 canonical `tensorplay.ops.mega` primitives**
+  (`paged_attention`, `varlen_flash_attn`, `rms_norm`, `fused_rope`, `swiglu`,
+  `grouped_mm`, `w4a16_mm`, `fp8_mm`, `fused_ce`, `fused_adamw`,
+  `deform_conv2d`, `pinned_host_alloc`, `dequantize_nf4`) backed by `muDNN`,
+  `muBLASLt`, and native `.mu` kernels.
+- Registers `MUSAGraph` into `tensorplay.accelerator`, the MUSA VMM capability
+  probe into `tensorplay.nn.cache`, and `"musa"` into
+  `tensorplay.serve.GraphRuntime` (`backend="auto"`).
 
 ## Next-Gen Hybrid Compiler (`backend="musa"`)
 
@@ -36,7 +47,7 @@ Registered via `tensorplay_compiler_backends` (with `"stax_musa"` and
 
 - **Stage 1 — Stax Gen-3**: lazy FlagTree/Triton-MUSA (`mtgpu`) and optional
   TileLang-MUSA lowering with live `TargetSpec` (`mp_22` 128-lane vs `mp_31`
-  32-lane) and zero eager `torch`/`triton` imports at module startup.
+  32-lane) and zero eager `triton` imports at module startup.
 - **Stage 2 — Native Multi-Shape `MUSAGraph` Cache**: `MUSAGraphManager` /
   `MUSAGraphRunner` with shared `MemPool`, zero-copy static weight binding,
   automatic drift promotion, and unsafe-op skip analysis.
