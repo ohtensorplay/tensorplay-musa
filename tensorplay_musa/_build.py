@@ -194,11 +194,11 @@ def arch_list() -> list[str]:
       4. Default single dev arch ``["31"]`` (MTT S5000 ``mp_31``)
     """
     raw = (os.environ.get("TP_MUSA_ARCH_LIST") or "").strip()
-    legacy = (os.environ.get("TP_MUSA_ARCH") or "").strip()
+    single_arch = (os.environ.get("TP_MUSA_ARCH") or "").strip()
     if raw:
         values = [value for value in re.split(r"[;,\s]+", raw) if value]
-    elif legacy:
-        values = [legacy]
+    elif single_arch:
+        values = [single_arch]
     else:
         detected = _detect_live_arch()
         return [detected] if detected else ["31"]

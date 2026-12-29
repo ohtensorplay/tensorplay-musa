@@ -265,7 +265,7 @@ __global__ void bitonic_sort_rows_kernel(const T* __restrict__ src, T* __restric
                         bool ni = std::isnan(vi);
                         bool nj = std::isnan(vj);
                         if (ni != nj) {
-                            // NaNs sort to the end (highest in asc, lowest in desc -> match PyTorch: NaN > all).
+                            // NaNs sort to the end (highest in asc, lowest in desc: NaN orders > all finite values).
                             i_before_j = descending ? ni : !ni;
                         } else if (ni) {
                             i_before_j = ii < ij;

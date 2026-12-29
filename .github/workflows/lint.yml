@@ -1,8 +1,8 @@
 name: lint
 
 # Static gate for the Python sources. The rule set lives in [tool.ruff] in
-# pyproject.toml and mirrors the core TensorPlay repository: correctness rules
-# only, so a backend checkout stays diff-compatible with the style it mirrors.
+# pyproject.toml and matches the core TensorPlay repository: correctness rules
+# only, keeping backend checkouts consistent with the shared lint profile.
 
 on:
   pull_request:
